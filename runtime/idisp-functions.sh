@@ -1,0 +1,591 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -Eeuo pipefail
+umask 077
+CTL=${IDISP_CTL:-/usr/sbin/idisp-ctl}
+DAEMON=${IDISP_DAEMON:-/usr/libexec/pve-idisp-guard/idisp-daemon}
+UTIL=$CTL
+fail() { printf 'idisp: %s\n' "$*" >&2; return 1; }
+require_root() { [[ $EUID == 0 ]] || fail 'root required'; }
+load_config() {
+    CONFIG=$1
+    [[ -f $CONFIG && ! -L $CONFIG && $(stat -c %u "$CONFIG") == 0 ]] || fail 'invalid configuration owner/type'
+    local mode key value
+    mode=$(stat -c %a "$CONFIG"); (( (8#$mode & 8#022) == 0 )) || fail 'configuration is writable by group/others'
+    RESTART_LIMIT=3 RESTART_WINDOW=600 BACKOFF_INITIAL=5 BACKOFF_MAX=120 STABLE_SECONDS=300 CLOSE_TIMEOUT=120 START_TIMEOUT=180
+    GATEWAY= STORAGE=local RUNTIME="$CTL" PROFILE=adlp-46a6-51c8 EXPECTED_KERNEL= MODULE_SHA256=
+    while IFS='=' read -r key value || [[ -n $key ]]; do
+        [[ -z $key || $key == \#* ]] && continue
+        [[ $value =~ ^[a-zA-Z0-9_./:-]+$ ]] || fail "invalid value for $key"
+        case $key in
+            VMID|STATE_DIR|LOG_DIR|RUNTIME|QMP_SOCKET|PID_FILE|PROFILE|EXPECTED_KERNEL|GPU_BDF|HDA_BDF|MODULE_SHA256|STORAGE|GATEWAY|RESTART_LIMIT|RESTART_WINDOW|BACKOFF_INITIAL|BACKOFF_MAX|STABLE_SECONDS|CLOSE_TIMEOUT|START_TIMEOUT) printf -v "$key" '%s' "$value" ;;
+            *) fail "unknown configuration key: $key" ;;
+        esac
+    done < "$CONFIG"
+    [[ ${VMID:-} =~ ^[1-9][0-9]{2,5}$ ]] || fail 'invalid VMID'
+    : "${STATE_DIR:?}" "${LOG_DIR:?}" "${EXPECTED_KERNEL:?}" "${MODULE_SHA256:?}"
+    for value in "$STATE_DIR" "$LOG_DIR" "$RUNTIME"; do
+        [[ $value == /* && $value != *..* ]] || fail 'paths must be absolute and contain no parent traversal'
+    done
+    GPU_BDF=${GPU_BDF:-0000:00:02.0} HDA_BDF=${HDA_BDF:-0000:00:1f.3}
+    [[ $PROFILE == adlp-46a6-51c8 && $GPU_BDF == 0000:00:02.0 && $HDA_BDF == 0000:00:1f.3 ]] || fail 'unsupported hardware profile'
+    if [[ $EXPECTED_KERNEL == auto || $MODULE_SHA256 == auto ]]; then
+        [[ $EXPECTED_KERNEL == auto && $MODULE_SHA256 == auto ]] || fail 'kernel and hash must both use auto'
+    else
+        [[ $MODULE_SHA256 =~ ^[0-9a-f]{64}$ ]] || fail 'invalid module hash'
+    fi
+    QMP_SOCKET=${QMP_SOCKET:-/run/qemu-server/$VMID.idisp-qmp}
+    PID_FILE=${PID_FILE:-/run/qemu-server/$VMID.pid}
+    [[ $QMP_SOCKET == /run/qemu-server/"$VMID".idisp-qmp && $PID_FILE == /run/qemu-server/"$VMID".pid ]] || fail 'dedicated VM paths required'
+    VM_CONFIG=/etc/pve/qemu-server/$VMID.conf
+    BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)
+    BOOT_STATE=$STATE_DIR/boot/$BOOT_ID
+    AUX=(0000:00:1f.4 0000:00:1f.5)
+    DEVICES=("$GPU_BDF" "$HDA_BDF" "${AUX[@]}")
+    NATIVE=(i915 snd_hda_intel i801_smbus intel-spi)
+    MODULE=pve_idisp_live DRIVER=pve-idisp-live
+    MODULE_FILE=$STATE_DIR/modules/$MODULE.ko
+    if [[ $EXPECTED_KERNEL == auto && ${2:-} != raw ]]; then kernel_resolve; fi
+}
+root_file_ok() {
+    [[ -f $1 && ! -L $1 && $(stat -c %u "$1") == 0 ]] || fail 'untrusted file owner or type'
+    local permissions; permissions=$(stat -c %a "$1")
+    (( (8#$permissions & 8#022) == 0 )) || fail 'trusted file is writable by group/others'
+}
+kernel_resolve() {
+    local running record hash
+    running=$(uname -r)
+    [[ $running =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$ ]] || fail 'unsupported kernel release format'
+    record=$STATE_DIR/kernels/$running/approved.json
+    root_file_ok "$record"
+    jq -e --arg kernel "$running" --arg profile "$PROFILE" '
+        .schema==1 and .kernel==$kernel and .profile==$profile and
+        .approval=="operator" and .module=="pve_idisp_live.ko" and
+        (.sha256|type=="string" and test("^[0-9a-f]{64}$"))' "$record" >/dev/null || fail 'kernel approval record invalid'
+    hash=$(jq -er .sha256 "$record")
+    MODULE_FILE=$STATE_DIR/kernels/$running/modules/$hash.ko
+    root_file_ok "$MODULE_FILE"
+    [[ $(sha256sum "$MODULE_FILE" | cut -d' ' -f1) == "$hash" ]] || fail 'approved module hash mismatch'
+    EXPECTED_KERNEL=$running MODULE_SHA256=$hash
+}
+kernel_record() {
+    local input=$1 origin=$2 directory temporary backup
+    directory=$STATE_DIR/kernels/$EXPECTED_KERNEL
+    [[ ! -e $directory || ${3:-} == replace ]] || fail 'kernel record already exists; explicit approval required to replace it'
+    mkdir -m 700 -p "$STATE_DIR/kernels"
+    temporary=$(mktemp -d "$STATE_DIR/kernels/.new.XXXXXXXX")
+    mkdir -m 700 "$temporary/modules"
+    install -m 0600 "$input" "$temporary/modules/$MODULE_SHA256.ko"
+    [[ $(sha256sum "$temporary/modules/$MODULE_SHA256.ko" | cut -d' ' -f1) == "$MODULE_SHA256" ]] || fail 'module changed during enrollment'
+    jq -n --arg kernel "$EXPECTED_KERNEL" --arg profile "$PROFILE" --arg hash "$MODULE_SHA256" --arg origin "$origin" \
+        '{schema:1,kernel:$kernel,profile:$profile,module:"pve_idisp_live.ko",sha256:$hash,approval:"operator",origin:$origin}' > "$temporary/approved.json"
+    sync -f "$temporary/modules/$MODULE_SHA256.ko"; sync -f "$temporary/approved.json"
+    if [[ -e $directory ]]; then
+        backup=$STATE_DIR/install/kernel-approval-$(date +%s%N)
+        mkdir -m 700 -p "$backup"
+        cp -a "$directory/approved.json" "$backup/approved-before.json"
+        mkdir -m 700 -p "$directory/modules"
+        if [[ -e $directory/modules/$MODULE_SHA256.ko ]]; then
+            cmp "$directory/modules/$MODULE_SHA256.ko" "$temporary/modules/$MODULE_SHA256.ko" || fail 'existing kernel object differs from its hash'
+        else
+            mv -T "$temporary/modules/$MODULE_SHA256.ko" "$directory/modules/$MODULE_SHA256.ko"
+        fi
+        sync -f "$directory/modules"
+        mv -T "$temporary/approved.json" "$directory/approved.json"
+        sync -f "$directory"
+    else
+        mv -T "$temporary" "$directory"
+    fi
+    sync -f "$STATE_DIR/kernels"
+}
+kernel_enable_auto() {
+    local record temporary
+    record=$STATE_DIR/install/kernel-auto-$(date +%s%N)
+    mkdir -m 700 -p "$record"
+    cp -a "$CONFIG" "$record/config-before"
+    temporary=$(mktemp "${CONFIG}.XXXXXXXX")
+    awk '/^EXPECTED_KERNEL=/{print "EXPECTED_KERNEL=auto";next} /^MODULE_SHA256=/{print "MODULE_SHA256=auto";next} {print}' "$CONFIG" > "$temporary"
+    chmod 0600 "$temporary"
+    sync -f "$temporary"; mv -T "$temporary" "$CONFIG"
+    sync -f "$(dirname -- "$CONFIG")"
+    cp "$CONFIG" "$record/config-after"
+}
+owner() { local p=/sys/bus/pci/devices/$1/driver; if [[ -L $p ]]; then basename "$(readlink -f "$p")"; else printf 'none\n'; fi; }
+stopped() { [[ $("$UTIL" identity "$PID_FILE") == '0 0' ]] || fail 'VM process is still present'; }
+kernel_ok() {
+    [[ $(uname -r) == "$EXPECTED_KERNEL" ]] || fail 'kernel differs from enrolled profile'
+    local taint; taint=$(cat /proc/sys/kernel/tainted)
+    (( (taint & 128) == 0 )) || fail 'kernel Oops detected; device operations refused'
+}
+artifact_ok() {
+    [[ $(sha256sum "$MODULE_FILE" | cut -d' ' -f1) == "$MODULE_SHA256" ]] || fail 'module artifact changed'
+    [[ $(modinfo -F vermagic "$MODULE_FILE") == "$EXPECTED_KERNEL "* ]] || fail 'module vermagic differs'
+    modinfo -p "$MODULE_FILE" | grep '^snapshot_sample:' >/dev/null || fail 'single-module snapshot interface required'
+}
+profile_ok() {
+    [[ $(cat /sys/bus/pci/devices/"$GPU_BDF"/vendor) == 0x8086 && $(cat /sys/bus/pci/devices/"$GPU_BDF"/device) == 0x46a6 ]] || fail 'GPU PCI ID differs'
+    [[ $(cat /sys/bus/pci/devices/"$HDA_BDF"/vendor) == 0x8086 && $(cat /sys/bus/pci/devices/"$HDA_BDF"/device) == 0x51c8 ]] || fail 'HDA PCI ID differs'
+    local group
+    group=$(find -L /sys/bus/pci/devices/"$HDA_BDF"/iommu_group/devices -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+    [[ $group == $'0000:00:1f.0\n0000:00:1f.3\n0000:00:1f.4\n0000:00:1f.5' ]] || fail 'unexpected HDA IOMMU group'
+}
+native_owners() {
+    local i
+    for i in "${!DEVICES[@]}"; do [[ $(owner "${DEVICES[i]}") == "${NATIVE[i]}" ]] || return 1; done
+}
+guard() {
+    kernel_ok; profile_ok; artifact_ok
+    if [[ -d /sys/module/$MODULE ]]; then
+        [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'loaded module is not the enrolled guard interface'
+    fi
+    [[ -f $STATE_DIR/expected-vm.conf ]] && cmp -s "$VM_CONFIG" "$STATE_DIR/expected-vm.conf" || fail 'VM configuration changed; re-enrollment required'
+    [[ ! -e /run/qemu-server/$VMID.reboot ]] || fail 'PVE owns an explicit reboot request'
+}
+live() {
+    guard
+    [[ $(owner "$GPU_BDF") == "$DRIVER" && $(owner "$HDA_BDF") == "$DRIVER" ]] || fail 'VM does not own the enrolled pair'
+    [[ $(cat /sys/module/"$MODULE"/parameters/faulted) == N ]] || fail 'private driver fault latch set'
+    [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'private module is not in guard mode'
+}
+native_idle() {
+    [[ $(owner "$GPU_BDF") == i915 ]] || fail 'native i915 required'
+    local -a reports; mapfile -t reports < <(find -L /sys/kernel/debug/dri -name i915_engine_info -print | while read -r p; do readlink -f "$p"; done | sort -u)
+    [[ ${#reports[@]} == 1 ]] || fail 'expected one native engine report'
+    local text; text=$(timeout 8 cat "${reports[0]}")
+    [[ $(printf '%s\n' "$text" | awk '/MMIO base:/ {$3=tolower($3); sub(/^0x0+/, "0x", $3); print $3}') == $'0x2000\n0x22000\n0x1c0000\n0x1d0000\n0x1c8000' ]] || fail 'engine register map differs'
+    [[ $(printf '%s\n' "$text" | awk '/^Idle\?/ {print $2}') == $'yes\nyes\nyes\nyes\nyes' ]] || fail 'native GPU engines busy'
+    printf '%s\n' "$text"
+}
+codec() { timeout 18 "$UTIL" codec "$HDA_BDF" 0x14f11f87 0x8086281c; }
+codec_wait() {
+    local response attempt
+    for attempt in {1..12}; do
+        if response=$(codec); then printf '%s\n' "$response"; return 0; fi
+        printf 'idisp: native codec probe not ready, attempt %s\n' "$attempt" >&2
+        sleep 1
+    done
+    printf '%s\n' "$response"
+    return 1
+}
+scope_capture() {
+    local dest=$1 conf id
+    mkdir -m 700 -p "$dest/vms"
+    printf '%s\n' "$BOOT_ID" > "$dest/boot-id"
+    for conf in /etc/pve/qemu-server/*.conf; do
+        id=${conf##*/}; id=${id%.conf}; [[ $id == "$VMID" ]] && continue
+        cp -- "$conf" "$dest/vms/$id.conf"
+        "$UTIL" identity "/run/qemu-server/$id.pid" > "$dest/vms/$id.identity"
+    done
+    ip -j address | jq -S --arg id "$VMID" '[.[] | select(.ifname | test("^(tap|fwbr|fwpr|fwln)"+$id+"[ip][0-9]+$") | not)]' > "$dest/address.json"
+    ip -j route | jq -S . > "$dest/route.json"
+    cp /etc/network/interfaces "$dest/interfaces"
+}
+scope_check() {
+    local before=$1 after id conf
+    [[ $(cat "$before/boot-id") == "$BOOT_ID" ]] || fail 'boot changed during operation'
+    for conf in "$before"/vms/*.conf; do
+        [[ -e $conf ]] || continue
+        id=${conf##*/}; id=${id%.conf}
+        cmp -s "$conf" "/etc/pve/qemu-server/$id.conf" || fail "other VM configuration changed: $id"
+        [[ $("$UTIL" identity "/run/qemu-server/$id.pid") == "$(cat "$before/vms/$id.identity")" ]] || fail "other VM identity changed: $id"
+    done
+    after=$(mktemp -d "$STATE_DIR/scope.XXXXXXXX")
+    scope_capture "$after"
+    cmp -s <(find "$before/vms" -name '*.conf' -printf '%f\n' | sort) <(find "$after/vms" -name '*.conf' -printf '%f\n' | sort) || fail 'other VM set changed during operation'
+    cmp -s "$before/address.json" "$after/address.json" && cmp -s "$before/route.json" "$after/route.json" && cmp -s "$before/interfaces" "$after/interfaces" || fail 'host network changed during operation'
+    # Keep the comparison snapshot as evidence; no recursive cleanup is used.
+}
+snapshot() {
+    local dest=$1 d p
+    [[ $dest == "$LOG_DIR/"* && $dest != *..* ]] || fail 'invalid evidence path'
+    mkdir -m 700 -p "$dest"
+    dmesg > "$dest/dmesg.txt"
+    journalctl -k -b --no-pager > "$dest/kernel-journal.txt"
+    cp "$VM_CONFIG" "$dest/vm.conf"
+    mkdir -m 700 -p "$dest/parameters"
+    for p in /sys/module/"$MODULE"/parameters/*; do [[ ${p##*/} == exercise ]] || cat "$p" > "$dest/parameters/${p##*/}"; done
+    for d in "${DEVICES[@]}"; do printf '%s %s\n' "$d" "$(owner "$d")"; done > "$dest/owners.txt"
+    scope_capture "$dest/scope-before"
+    printf '%s\n' "$dest" > "$STATE_DIR/active-attempt.tmp"
+    mv -T "$STATE_DIR/active-attempt.tmp" "$STATE_DIR/active-attempt"
+}
+health() {
+    local dest=$1
+    guard; stopped; native_owners || fail 'native owners not restored'
+    native_idle > "$dest/native-engines.txt"
+    codec > "$dest/native-codecs.json"
+    [[ -z $GATEWAY ]] || ping -n -c 1 -W 1 "$GATEWAY" > "$dest/gateway.txt"
+    scope_check "$dest/scope-before"
+}
+capture_native_policy() {
+    local d name
+    mkdir -m 700 -p "$BOOT_STATE/native"
+    for d in "${DEVICES[@]}"; do
+        mkdir -m 700 -p "$BOOT_STATE/native/$d"
+        for name in driver_override reset_method power/control; do
+            [[ -f /sys/bus/pci/devices/$d/$name ]] || continue
+            cat "/sys/bus/pci/devices/$d/$name" > "$BOOT_STATE/native/$d/${name//\//-}"
+        done
+    done
+}
+prepare_boot() (
+    local loaded=0
+    trap 'if [[ $loaded == 1 && -d /sys/module/$MODULE ]]; then rmmod "$MODULE" || true; fi' EXIT
+    [[ -f $BOOT_STATE/seed.conf ]] && return
+    kernel_ok; profile_ok; artifact_ok; stopped; native_owners || fail 'clean native state required for boot enrollment'
+    mkdir -m 700 -p "$BOOT_STATE"
+    dmesg > "$BOOT_STATE/earliest-dmesg.txt"
+    codec > "$BOOT_STATE/codec-before.json"
+    native_idle > "$BOOT_STATE/native-engines.txt"
+    capture_native_policy
+    [[ ! -e /sys/module/$MODULE ]] || fail 'private module already loaded; seed capture requires an unloaded instance'
+    local render p=/sys/module/$MODULE/parameters
+    render=$(readlink -f /dev/dri/by-path/pci-"$GPU_BDF"-render)
+    [[ -c $render ]] || fail 'native render node missing'
+    insmod "$MODULE_FILE" confirm=0x51c846a6 mode=snapshot snapshot_sample=1 "snapshot_render_path=$render"
+    loaded=1
+    mkdir -m 700 -p "$BOOT_STATE/snapshot-parameters"
+    local parameter
+    for parameter in "$p"/snapshot_* "$p"/mode; do
+        cat "$parameter" > "$BOOT_STATE/snapshot-parameters/${parameter##*/}"
+    done
+    if [[ $(cat "$p/mode") != snapshot || $(cat "$p/snapshot_last_result") != 0 || $(cat "$p/snapshot_samples") != 3 || $(cat "$p/snapshot_frames_advanced") != 2 ||
+          $(cat "$p/snapshot_locks_acquired") != "$(cat "$p/snapshot_locks_released")" || $(cat "$p/snapshot_all_locks_released") != Y ||
+          $(cat "$p/snapshot_codec_pm_put") != Y || $(cat "$p/snapshot_gpu_pm_put") != Y || $(cat "$p/snapshot_mode_config_released") != Y ]]; then
+        rmmod "$MODULE"; loaded=0; fail 'native seed capture refused'; return
+    fi
+    local pin freq; pin=$(cat "$p/snapshot_seed_pin"); freq=$(cat "$p/snapshot_seed_freq")
+    (( (pin & 0x80000000) && !(pin & ~0xb01ff1ff) && freq == 0x8010 )) || { rmmod "$MODULE"; loaded=0; fail 'invalid native seed'; return; }
+    printf 'PIN_VALUE=%s\nFREQ_VALUE=%s\n' "$pin" "$freq" > "$BOOT_STATE/seed.conf.tmp"
+    rmmod "$MODULE"; loaded=0
+    codec > "$BOOT_STATE/codec-after.json"
+    mv -T "$BOOT_STATE/seed.conf.tmp" "$BOOT_STATE/seed.conf"
+    : "$loaded"
+)
+module_unused() {
+    [[ $(cat /sys/module/"$MODULE"/refcnt) == 0 ]] || fail 'private module still referenced'
+    [[ -z $(find /sys/module/"$MODULE"/holders -mindepth 1 -maxdepth 1 -print) ]] || fail 'private module has holders'
+    [[ -z $(find /sys/bus/pci/drivers/"$DRIVER" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]' -print) ]] || fail 'private PCI devices still bound'
+}
+load_module() {
+    artifact_ok
+    local pin freq
+    pin=$(sed -n 's/^PIN_VALUE=//p' "$BOOT_STATE/seed.conf"); freq=$(sed -n 's/^FREQ_VALUE=//p' "$BOOT_STATE/seed.conf")
+    [[ $pin =~ ^[0-9]+$ && $freq =~ ^[0-9]+$ ]] || fail 'invalid seed'
+    modprobe vfio
+    insmod "$MODULE_FILE" confirm=0x51c846a6 mode=guard "pin_value=$pin" "freq_value=$freq"
+    [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'private module is not in guard mode'
+    [[ $(cat /sys/module/"$MODULE"/parameters/faulted) == N ]] || fail 'new private module faulted'
+}
+bind_device() { [[ $(owner "$1") == none ]] || fail 'device is already bound'; printf '%s\n' "$1" > "/sys/bus/pci/drivers/$2/bind"; [[ $(owner "$1") == "$2" ]]; }
+unbind_device() { local driver; driver=$(owner "$1"); [[ $driver == none ]] || printf '%s\n' "$1" > "/sys/bus/pci/drivers/$driver/unbind"; [[ $(owner "$1") == none ]]; }
+handoff() {
+    guard; prepare_boot; stopped; native_owners || fail 'native owners required'
+    native_idle > /dev/null; codec > /dev/null
+    if [[ -d /sys/module/$MODULE ]]; then
+        if [[ $(cat /sys/module/"$MODULE"/parameters/faulted) == Y ]]; then
+            module_unused; native_idle > /dev/null; codec > /dev/null; kernel_ok; stopped
+            rmmod "$MODULE"; load_module
+            module_unused; codec > /dev/null
+            for p in gpu_opens hda_opens real_reset_passes unexpected_notifies; do [[ $(cat /sys/module/"$MODULE"/parameters/"$p") == 0 ]] || fail 'unexpected activity after private reload'; done
+        fi
+    else load_module; fi
+    local rc d
+    if compgen -G '/dev/snd/*' > /dev/null; then rc=0; fuser /dev/snd/* >/dev/null 2>&1 || rc=$?; [[ $rc == 1 ]] || fail 'sound devices busy or fuser failed'; fi
+    if compgen -G '/dev/mtd*' > /dev/null; then rc=0; fuser /dev/mtd* >/dev/null 2>&1 || rc=$?; [[ $rc == 1 ]] || fail 'MTD devices busy or fuser failed'; fi
+    ! awk '{print $1}' /proc/mounts | grep -q mtd || fail 'MTD filesystem mounted'
+    for d in "$GPU_BDF" "$HDA_BDF"; do printf 'on\n' > "/sys/bus/pci/devices/$d/power/control"; done
+    unbind_device "$HDA_BDF"; unbind_device "$GPU_BDF"
+    for d in "${AUX[@]}"; do unbind_device "$d"; done
+    "$UTIL" pci-command "$GPU_BDF" clear-master
+    for d in "$HDA_BDF" "$GPU_BDF"; do printf '%s\n' "$DRIVER" > "/sys/bus/pci/devices/$d/driver_override"; bind_device "$d" "$DRIVER"; done
+}
+restore_native() {
+    kernel_ok; stopped
+    [[ -f $BOOT_STATE/seed.conf ]] || fail 'current boot native policy missing'
+    local d i override control
+    for d in "$HDA_BDF" "$GPU_BDF"; do
+        [[ $(owner "$d") == "$DRIVER" || $(owner "$d") == none || $(owner "$d") == i915 || $(owner "$d") == snd_hda_intel ]] || fail 'unexpected pair owner'
+        [[ $(owner "$d") != "$DRIVER" ]] || unbind_device "$d"
+        override=$(cat "$BOOT_STATE/native/$d/driver_override"); [[ $override != '(null)' ]] || override=
+        printf '%s\n' "$override" > "/sys/bus/pci/devices/$d/driver_override"
+        [[ $(owner "$d") != none ]] || "$UTIL" pci-command "$d" memory
+    done
+    for i in "${!DEVICES[@]}"; do
+        d=${DEVICES[i]}
+        [[ $(owner "$d") == "${NATIVE[i]}" ]] || bind_device "$d" "${NATIVE[i]}"
+        control=$(cat "$BOOT_STATE/native/$d/power-control")
+        printf '%s\n' "$control" > "/sys/bus/pci/devices/$d/power/control"
+        if [[ -f $BOOT_STATE/native/$d/reset_method ]]; then
+            [[ $(cat "$BOOT_STATE/native/$d/reset_method") == "$(cat "/sys/bus/pci/devices/$d/reset_method")" ]] || fail 'reset method changed'
+        fi
+    done
+    codec_wait
+}
+auto_gate() {
+    [[ -f $STATE_DIR/auto-attempt.json ]] || return 0
+    local pid start expected now
+    pid=$(jq -er .launcher_pid "$STATE_DIR/auto-attempt.json"); start=$(jq -er .launcher_start "$STATE_DIR/auto-attempt.json")
+    "$UTIL" descendant "$pid" "$start" || return 0
+    expected=$(jq -er .stop_token "$STATE_DIR/auto-attempt.json"); now=$("$UTIL" stop-token "$VMID")
+    if [[ $expected != "$now" || -e $STATE_DIR/INHIBIT ]]; then
+        printf '%s\n' "$expected" > "$STATE_DIR/auto-cancelled"
+        fail 'automatic start cancelled by operator stop'; return 75
+    fi
+    printf 'idisp: automatic start intent checked under PVE configuration lock\n'
+}
+
+admin_main() {
+    require_root
+    [[ $# -ge 2 ]] || { echo 'usage: idisp-ctl ACTION CONFIG [ARG]' >&2; exit 2; }
+    action=$1; arg=${3:-}
+    case $action in
+        kernel-status|kernel-approve|dkms-status|status) load_config "$2" raw ;;
+        *) load_config "$2" ;;
+    esac
+    unit=pve-idisp-recover@$VMID.service
+    api_config() { pvesh get "/nodes/$(basename "$(readlink -f /etc/pve/local)")/qemu/$VMID/config" --output-format json; }
+    init_dirs() { install -d -m 0700 "$STATE_DIR" "$STATE_DIR/modules" "$STATE_DIR/install" "$STATE_DIR/boot" "$LOG_DIR"; }
+    check_stopped_native() { kernel_ok; profile_ok; stopped; native_owners || fail 'native owners required'; }
+    case $action in
+        kernel-auto)
+            kernel_ok; profile_ok; artifact_ok
+            if [[ ! -e $STATE_DIR/kernels/$EXPECTED_KERNEL ]]; then kernel_record "$MODULE_FILE" imported-enrolled-artifact; fi
+            local enrolled_hash=$MODULE_SHA256
+            kernel_resolve
+            [[ $MODULE_SHA256 == "$enrolled_hash" ]] || fail 'existing approval selects a different module'
+            kernel_enable_auto
+            printf 'Automatic kernel selection enabled; active module unchanged.\n'
+            ;;
+        kernel-status)
+            printf 'Running kernel: %s\nConfigured kernel: %s\n' "$(uname -r)" "$EXPECTED_KERNEL"
+            local manifest
+            for manifest in "$STATE_DIR"/kernels/*/approved.json; do
+                [[ ! -e $manifest ]] || jq -c '{kernel,profile,sha256,approval,origin}' "$manifest"
+            done
+            if [[ $EXPECTED_KERNEL == auto ]]; then kernel_resolve; fi
+            printf 'Selected kernel: %s\nSelected module: %s\nSelected hash: %s\n' "$EXPECTED_KERNEL" "$MODULE_FILE" "$MODULE_SHA256"
+            ;;
+        kernel-approve)
+            # Explicit operator approval after the target kernel's hardware
+            # validation. This command checks the stopped native boundary but
+            # does not claim to automate guest/FLR lifecycle validation.
+            root_file_ok "$arg"
+            stopped; native_owners || fail 'stopped native device ownership required'
+            [[ ! -d /sys/module/$MODULE ]] || fail 'private module must be unloaded before approving a new artifact'
+            EXPECTED_KERNEL=$(uname -r)
+            [[ $EXPECTED_KERNEL =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$ ]] || fail 'invalid kernel release'
+            MODULE_FILE=$arg MODULE_SHA256=$(sha256sum "$arg" | cut -d' ' -f1)
+            kernel_ok; profile_ok; artifact_ok
+            native_idle >/dev/null; codec >/dev/null
+            kernel_record "$MODULE_FILE" operator-validated-artifact replace
+            kernel_resolve; kernel_enable_auto
+            printf 'Kernel approval recorded; module will be selected on protected start. VM remains stopped.\n'
+            ;;
+        dkms-install)
+            command -v dkms >/dev/null || fail 'install the dkms package first'
+            kernel_ok; profile_ok
+            [[ -d $arg ]] || fail 'source root required'
+            local source_root version destination record path
+            source_root=$(readlink -f -- "$arg")
+            [[ $source_root =~ ^/[a-zA-Z0-9_./-]+$ && $source_root != *..* ]] || fail 'source path must be absolute without spaces or traversal'
+            version=$(cat "$source_root/VERSION")
+            [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || fail 'invalid source version'
+            grep -Fx "PACKAGE_VERSION=\"$version\"" "$source_root/packaging/dkms.conf" >/dev/null || fail 'DKMS/source versions differ'
+            destination=/usr/src/pve-idisp-guard-$version
+            [[ ! -e $destination ]] || fail 'DKMS source already exists; inspect registration rather than overwriting it'
+            record=$STATE_DIR/install/dkms-$version-$(date +%s%N)
+            mkdir -m 700 -p "$record"
+            cp "$CONFIG" "$record/config-before"
+            sha256sum "$MODULE_FILE" > "$record/enrolled-module-before.sha256"
+            dkms status > "$record/status-before.txt"
+            install -d -m 0755 "$destination" "$destination/src/driver" "$destination/packaging"
+            for path in "$source_root"/src/driver/*.c "$source_root"/src/driver/*.h "$source_root"/src/driver/Makefile; do
+                [[ $path != *.mod.c ]] || continue
+                [[ -f $path && ! -L $path ]] || fail 'invalid kernel source entry'
+                install -m 0644 "$path" "$destination/src/driver/"
+            done
+            install -m 0644 "$source_root/packaging/dkms.conf" "$destination/dkms.conf"
+            install -m 0644 "$source_root/packaging/dkms.mk" "$destination/packaging/"
+            install -m 0644 "$source_root/VERSION" "$source_root/LICENSE" "$source_root/THIRD_PARTY.md" "$destination/"
+            dkms add -m pve-idisp-guard -v "$version" >> "$record/dkms.log" 2>&1
+            dkms build -m pve-idisp-guard -v "$version" -k "$EXPECTED_KERNEL" >> "$record/dkms.log" 2>&1
+            dkms install -m pve-idisp-guard -v "$version" -k "$EXPECTED_KERNEL" >> "$record/dkms.log" 2>&1
+            cmp "$CONFIG" "$record/config-before"
+            sha256sum -c "$record/enrolled-module-before.sha256" >> "$record/dkms.log"
+            dkms status -m pve-idisp-guard | tee "$record/status-after.txt"
+            printf 'DKMS registered. Enrolled module and configuration unchanged; log: %s\n' "$record"
+            ;;
+        dkms-status)
+            command -v dkms >/dev/null || fail 'dkms is not installed'
+            dkms status -m pve-idisp-guard
+            if [[ $EXPECTED_KERNEL == auto ]]; then kernel_resolve; fi
+            printf 'Enrolled kernel: %s\nEnrolled artifact: %s\nEnrolled hash: %s\n' "$EXPECTED_KERNEL" "$MODULE_FILE" "$MODULE_SHA256"
+            printf 'DKMS module for enrolled kernel: '
+            modinfo -k "$EXPECTED_KERNEL" -n "$MODULE" || true
+            ;;
+        dkms-remove)
+            command -v dkms >/dev/null || fail 'dkms is not installed'
+            [[ $arg =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || fail 'DKMS version required'
+            dkms remove -m pve-idisp-guard -v "$arg" --all
+            printf 'DKMS version removed; source, enrolled private artifact and recovery logs retained.\n'
+            ;;
+        check)
+            kernel_ok; profile_ok
+            printf 'VM %s\nKernel %s\nGPU %s\nHDA %s\n' "$VMID" "$(uname -r)" "$(owner "$GPU_BDF")" "$(owner "$HDA_BDF")"
+            ;;
+        prepare)
+            [[ -d $arg ]] || fail 'artifact directory required'
+            check_stopped_native
+            init_dirs
+            [[ ! -e $STATE_DIR/install/original.json ]] || fail 'installation already prepared'
+            dmesg > "$STATE_DIR/install/earliest-dmesg.txt"
+            cp "$arg/pve_idisp_live.ko" "$STATE_DIR/modules/"
+            artifact_ok
+            api_config > "$STATE_DIR/install/original.json"
+            cp "$VM_CONFIG" "$STATE_DIR/install/original.conf"
+            prepare_boot
+            printf 'Prepared state: %s. VM configuration unchanged.\n' "$STATE_DIR"
+            ;;
+        activate)
+            check_stopped_native; artifact_ok; codec > "$STATE_DIR/install/activate-codecs.json"
+            [[ -f $BOOT_STATE/seed.conf ]] || prepare_boot
+            api_config > "$STATE_DIR/install/before-activate.json"
+            [[ $(jq -r 'has("lock")' "$STATE_DIR/install/before-activate.json") == false ]] || fail 'PVE VM configuration lock present'
+            [[ $(jq -er .hostpci0 "$STATE_DIR/install/before-activate.json") == "$GPU_BDF"* && $(jq -er .hostpci1 "$STATE_DIR/install/before-activate.json") == "$HDA_BDF"* ]] || fail 'hostpci0/hostpci1 differ from enrolled pair'
+            old_hook=$(jq -r '.hookscript // ""' "$STATE_DIR/install/before-activate.json")
+            [[ -z $old_hook || $arg == --replace-hook ]] || fail 'existing hook requires explicit replacement or integration'
+            args=$(jq -r '.args // ""' "$STATE_DIR/install/before-activate.json")
+            [[ $args != *-action* && $args != *-no-reboot* ]] || fail 'conflicting QEMU action policy'
+            channel="-qmp unix:$QMP_SOCKET,server=on,wait=off"
+            if [[ $args != *"$channel"* ]]; then
+                [[ $args != *idisp-qmp* ]] || fail 'conflicting event channel'
+                args="${args:+$args }$channel"
+            fi
+            args="$args -action reboot=shutdown"
+            hook_id="$STORAGE:snippets/pve-idisp-guard-$VMID.sh"
+            hook_path=$(pvesm path "$hook_id")
+            [[ ! -e $hook_path ]] || fail 'generated hook path already exists'
+            printf '#!/bin/bash\nexec %q hook %q "$@"\n' "$CTL" "$CONFIG" > "$STATE_DIR/install/new-hook.sh"
+            install -m 0755 "$STATE_DIR/install/new-hook.sh" "$hook_path"
+            gpu=$(jq -er '.hostpci0 | split(",") | map(select(startswith("driver=")|not)) | .+["driver=keep"] | join(",")' "$STATE_DIR/install/before-activate.json")
+            hda=$(jq -er '.hostpci1 | split(",") | map(select(startswith("driver=")|not)) | .+["driver=keep"] | join(",")' "$STATE_DIR/install/before-activate.json")
+            jq -n --arg gpu "$gpu" --arg hda "$hda" --arg args "$args" --arg hook "$hook_id" '{hostpci0:$gpu,hostpci1:$hda,args:$args,hookscript:$hook}' > "$STATE_DIR/install/owned.json"
+            digest=$(jq -er .digest "$STATE_DIR/install/before-activate.json")
+            qm set "$VMID" --digest "$digest" --hostpci0 "$gpu" --hostpci1 "$hda" --args "$args" --hookscript "$hook_id"
+            api_config > "$STATE_DIR/install/after-activate.json"
+            for key in hostpci0 hostpci1 args hookscript; do [[ $(jq -er --arg k "$key" '.[$k]' "$STATE_DIR/install/after-activate.json") == "$(jq -er --arg k "$key" '.[$k]' "$STATE_DIR/install/owned.json")" ]] || fail 'activation verification failed'; done
+            cp "$VM_CONFIG" "$STATE_DIR/expected-vm.conf"
+            printf 'Activated VM %s hook and QEMU policy. VM remains stopped.\n' "$VMID"
+            ;;
+        enable)
+            guard
+            systemctl daemon-reload
+            systemctl enable --now "$unit"
+            ;;
+        disable)
+            systemctl disable --now "$unit"
+            "$UTIL" action "$CONFIG" reset || true
+            printf 'Controller disabled. Remove launch arguments with rollback after the VM is stopped.\n'
+            ;;
+        unlock)
+            systemctl stop "$unit"
+            rm -f -- "$STATE_DIR/INHIBIT"
+            options=(); [[ $arg != --reset-budget ]] || options+=(--reset-budget)
+            "$DAEMON" --config "$CONFIG" --unlock "${options[@]}"
+            systemctl start "$unit"
+            ;;
+        inhibit)
+            touch "$STATE_DIR/INHIBIT"
+            systemctl stop "$unit"
+            "$UTIL" action "$CONFIG" reset || true
+            ;;
+        status)
+            systemctl show "$unit" -p ActiveState -p SubState -p Result
+            [[ ! -f $STATE_DIR/recovery-state.json ]] || jq . "$STATE_DIR/recovery-state.json"
+            ;;
+        rollback)
+            systemctl disable --now "$unit" || true
+            "$UTIL" action "$CONFIG" reset || true
+            check_stopped_native
+            api_config > "$STATE_DIR/install/before-rollback.json"
+            for key in hostpci0 hostpci1 args hookscript; do
+                [[ $(jq -r --arg k "$key" '.[$k] // ""' "$STATE_DIR/install/before-rollback.json") == "$(jq -r --arg k "$key" '.[$k] // ""' "$STATE_DIR/install/owned.json")" ]] || fail "owned field changed: $key"
+            done
+            changes=(); deletes=()
+            for key in hostpci0 hostpci1 args hookscript; do
+                if jq -e --arg k "$key" 'has($k)' "$STATE_DIR/install/before-activate.json" >/dev/null; then changes+=("--$key" "$(jq -r --arg k "$key" '.[$k]' "$STATE_DIR/install/before-activate.json")"); else deletes+=("$key"); fi
+            done
+            [[ ${#deletes[@]} == 0 ]] || changes+=(--delete "$(IFS=,; echo "${deletes[*]}")")
+            qm set "$VMID" --digest "$(jq -er .digest "$STATE_DIR/install/before-rollback.json")" "${changes[@]}"
+            cp "$VM_CONFIG" "$STATE_DIR/install/rolled-back.conf"
+            printf 'Owned VM fields restored. Logs, backups and unused binaries retained.\n'
+            ;;
+        *) echo 'unknown action' >&2; exit 2 ;;
+    esac
+
+}
+runtime_main() {
+    require_root
+    [[ ${1:-} == --config && $# -ge 3 ]] || { echo 'usage: idisp-ctl --config FILE ACTION [ARG]' >&2; exit 2; }
+    load_config "$2"; action=$3; arg=${4:-}
+    case $action in
+        guard) [[ ! -e $STATE_DIR/INHIBIT ]]; guard ;;
+        live) live ;;
+        ready) stopped; native_owners ;;
+        snapshot) snapshot "$arg" ;;
+        scope-check) scope_check "$arg" ;;
+        health) health "$arg" ;;
+        restore) restore_native ;;
+        unlock-check) guard; if [[ $("$UTIL" identity "$PID_FILE") == '0 0' ]]; then native_owners; native_idle > /dev/null; codec > /dev/null; else live; fi ;;
+        start)
+            guard; stopped; native_owners
+            [[ $("$UTIL" stop-token "$VMID") == "$arg" ]] || exit 75
+            read -r launcher_pid launcher_start < <("$UTIL" proc "$BASHPID")
+            jq -n --arg token "$arg" --argjson pid "$launcher_pid" --argjson start "$launcher_start" '{launcher_pid:$pid,launcher_start:$start,stop_token:$token}' > "$STATE_DIR/auto-attempt.json.tmp"
+            mv -T "$STATE_DIR/auto-attempt.json.tmp" "$STATE_DIR/auto-attempt.json"
+            trap 'rm -f -- "$STATE_DIR/auto-attempt.json"' EXIT
+            result=0; qm start "$VMID" || result=$?
+            if (( result != 0 )) && [[ -f $STATE_DIR/auto-cancelled && $(cat "$STATE_DIR/auto-cancelled") == "$arg" ]]; then exit 75; fi
+            exit "$result"
+            ;;
+        *) echo 'unknown runtime action' >&2; exit 2 ;;
+    esac
+
+}
+hook_main() {
+    require_root
+    [[ $# == 3 ]] || exit 2
+    load_config "$1"
+    [[ $2 == "$VMID" ]] || exit 2
+    run=$LOG_DIR/hook-$3-$(date +%s%N)
+    mkdir -m 700 -p "$run"
+    dmesg > "$run/dmesg-before.txt"
+    exec > >(tee -a "$run/hook.log") 2>&1
+    case $3 in
+        pre-start)
+            auto_gate; guard
+            trap 'result=$?; trap - ERR; "$CTL" --config "$CONFIG" restore > "$run/restore-after-refusal.txt" 2>&1 || true; exit "$result"' ERR
+            handoff
+            auto_gate
+            trap - ERR
+            ;;
+        post-start) live ;;
+        post-pci-prepare) : ;;
+        pre-stop) date --iso-8601=ns > "$STATE_DIR/manual-stop-observed" ;;
+        post-stop) restore_native > "$run/native-restore.txt" ;;
+        *) printf 'idisp: advisory hook phase %s\n' "$3" ;;
+    esac
+    dmesg > "$run/dmesg-after.txt"
+
+}
+# Sourcing exposes functions for isolated tests and the optional scope monitor.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    mode=${1:-}; [[ $# -gt 0 ]] || exit 2; shift
+    case $mode in
+        admin) admin_main "$@" ;;
+        runtime) runtime_main "$@" ;;
+        hook) hook_main "$@" ;;
+        *) echo 'invalid control dispatch mode' >&2; exit 2 ;;
+    esac
+fi

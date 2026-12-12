@@ -1,0 +1,18 @@
+[Unit]
+Description=Intel display audio cold recovery for PVE VM %i
+After=pve-cluster.service qmeventd.service
+Requires=pve-cluster.service
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/pve-idisp-guard/idisp-daemon --config /etc/pve-idisp-guard/%i.conf
+Restart=on-failure
+RestartSec=10
+KillMode=process
+TimeoutStopSec=240
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
