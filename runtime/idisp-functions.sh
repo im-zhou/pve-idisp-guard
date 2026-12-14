@@ -138,6 +138,21 @@ vm_config_matches() {
     local old=$1 new=$2 policy=$3
     [[ -s $old && -s $new ]] || return 1
     LC_ALL=C awk -v policy="$policy" '
+        # Device definitions can follow boot. Normalize only after both files
+        # have been read, keeping the order of all unchanged devices.
+        function boot_order(f,    list, devices, n, i, dev, result) {
+            list = boot[f]
+            if (list !~ /^boot:[[:space:]]*order=[a-zA-Z0-9]+(;[a-zA-Z0-9]+)*$/)
+                return list
+            sub(/^boot:[[:space:]]*order=/, "", list)
+            n = split(list, devices, ";")
+            for (i = 1; i <= n; i++) {
+                dev = devices[i]
+                if (cdrom[f,dev] && !seen[3-f,dev]) continue
+                result = result ";" dev
+            }
+            return result
+        }
         FNR == 1 { file++; history = 0 }
         /^\[PENDING\]/ { exit 1 }
         /^\[/ { history = 1 }
@@ -152,7 +167,11 @@ vm_config_matches() {
             } else {
                 if (policy == "review") next
                 if (key ~ /^(name|description|cores|memory|agent)$/) next
-                if (key ~ /^(ide|sata|scsi)[0-9]+$/ && /,media=cdrom(,|$)/) next
+                if (key == "boot") { boot[file] = $0; next }
+                if (key ~ /^(ide|sata|scsi)[0-9]+$/ && /,media=cdrom(,|$)/) {
+                    cdrom[file,key] = 1
+                    next
+                }
             }
             if (file == 1) expected[key] = $0
             else {
@@ -162,6 +181,7 @@ vm_config_matches() {
         }
         END {
             if (file != 2 || length(expected) || snapshots[1] != snapshots[2]) exit 1
+            if (boot[1] != boot[2] && boot_order(1) != boot_order(2)) exit 1
             split("hostpci0 hostpci1 args hookscript", required)
             for (i in required) if (!seen[1,required[i]]) exit 1
         }

@@ -174,7 +174,7 @@ idisp-ctl unlock /etc/pve-idisp-guard/200.conf
 idisp-ctl unlock /etc/pve-idisp-guard/200.conf --reset-budget
 ```
 
-The guard tolerates changes to IDE/SATA/SCSI CD-ROMs (including ISO swaps), name, comments, description, cores, memory, agent and active key ordering. It never updates the baseline automatically.
+The guard tolerates changes to IDE/SATA/SCSI CD-ROMs (including ISO swaps and matching boot order entries for added or removed drives), name, comments, description, cores, memory, agent and active key ordering. It never updates the baseline automatically.
 
 With the VM stopped, run `idisp-ctl re-enroll CONFIG` for other changes. Review the full diff locally (it may contain secrets) and type `yes` to back up and atomically replace the baseline. Changes to hostpci devices, args, hookscript, machine, BIOS or snapshot sections cannot be approved this way. Resolve pending changes first. Avoid concurrent PVE edits and starts during review.
 

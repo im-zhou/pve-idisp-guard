@@ -144,7 +144,7 @@ idisp-ctl unlock /etc/pve-idisp-guard/200.conf
 idisp-ctl unlock /etc/pve-idisp-guard/200.conf --reset-budget
 ```
 
-允许增删 IDE、SATA、SCSI 虚拟光驱、更换 ISO、调整名称、备注、cores、memory、agent 和当前配置字段顺序。运行时不会自动改写基准。
+允许增删 IDE、SATA、SCSI 虚拟光驱及其对应的启动顺序条目（其他设备顺序须保持不变）、更换 ISO、调整名称、备注、cores、memory、agent 和当前配置字段顺序。运行时不会自动改写基准。
 
 其他变更请在停机后执行 `idisp-ctl re-enroll /etc/pve-idisp-guard/200.conf`（替换 VMID）。在本机审阅完整差异，可能包含敏感信息。输入 `yes` 后备份旧基准并原子替换。该命令拒绝接受 hostpci 设备、args、hookscript、machine、bios 或快照区段的变化。请先处理待生效配置，审阅期间避免并发编辑或启动。
 

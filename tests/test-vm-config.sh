@@ -31,6 +31,28 @@ sed -i 's/none,/local:iso\/guest.iso,/' "$VM_CONFIG"
 vm_config_matches "$old" "$VM_CONFIG" runtime
 sed -i '/^ide2:/d' "$VM_CONFIG"
 vm_config_matches "$old" "$VM_CONFIG" runtime
+# VM 102: PVE also removed ide2 from boot when detaching the ISO drive.
+(
+    old=$STATE_DIR/with-cd
+    VM_CONFIG=$STATE_DIR/without-cd
+    sed '/^ide2:/d' "$STATE_DIR/expected-vm.conf" > "$VM_CONFIG"
+    cp "$VM_CONFIG" "$old"
+    printf '%s\n' 'boot: order=scsi0;ide2' \
+        'ide2: local:iso/virtio-win-0.1.302.iso,media=cdrom,size=856810K' >> "$old"
+    echo 'boot: order=scsi0' >> "$VM_CONFIG"
+    vm_config_matches "$old" "$VM_CONFIG" runtime
+    vm_config_matches "$VM_CONFIG" "$old" runtime
+    sed -i 's/scsi0;ide2/scsi0;ide2;net0/' "$old"
+    reject runtime
+    sed -i 's/order=scsi0/order=net0;scsi0/' "$VM_CONFIG"
+    reject runtime
+    sed -i 's/order=net0;scsi0/order=scsi0;net0/' "$VM_CONFIG"
+    vm_config_matches "$old" "$VM_CONFIG" runtime
+    grep '^ide2:' "$old" >> "$VM_CONFIG"
+    reject runtime
+    sed -i 's/^boot:.*/boot: cdn/' "$VM_CONFIG"
+    reject runtime
+)
 for key in args hostpci0 hostpci1 hookscript machine bios; do
     sed "/^$key:/s/$/x/" "$old" > "$VM_CONFIG"
     reject runtime
