@@ -133,12 +133,83 @@ native_owners() {
     local i
     for i in "${!DEVICES[@]}"; do [[ $(owner "${DEVICES[i]}") == "${NATIVE[i]}" ]] || return 1; done
 }
+# Compare active PVE keys independent of order. Keep snapshot sections opaque.
+vm_config_matches() {
+    local old=$1 new=$2 policy=$3
+    [[ -s $old && -s $new ]] || return 1
+    LC_ALL=C awk -v policy="$policy" '
+        FNR == 1 { file++; history = 0 }
+        /^\[PENDING\]/ { exit 1 }
+        /^\[/ { history = 1 }
+        history { snapshots[file] = snapshots[file] $0 "\n"; next }
+        /^#/ || /^[[:space:]]*$/ { next }
+        !/^[a-zA-Z0-9_-]+:/ { exit 1 }
+        {
+            key = substr($0, 1, index($0, ":") - 1)
+            if (seen[file,key]++) exit 1
+            if (key ~ /^(hostpci[0-9]+|args|hookscript|bios|machine)$/) {
+                if ($0 ~ /:[[:space:]]*$/) exit 1
+            } else {
+                if (policy == "review") next
+                if (key ~ /^(name|description|cores|memory|agent)$/) next
+                if (key ~ /^(ide|sata|scsi)[0-9]+$/ && /,media=cdrom(,|$)/) next
+            }
+            if (file == 1) expected[key] = $0
+            else {
+                if (!(key in expected) || expected[key] != $0) exit 1
+                delete expected[key]
+            }
+        }
+        END {
+            if (file != 2 || length(expected) || snapshots[1] != snapshots[2]) exit 1
+            split("hostpci0 hostpci1 args hookscript", required)
+            for (i in required) if (!seen[1,required[i]]) exit 1
+        }
+    ' "$old" "$new"
+}
+
+# Run in a subshell so the cleanup trap and lock are local to this operation.
+re_enroll() (
+    set -e
+    local baseline=$STATE_DIR/expected-vm.conf work answer
+    [[ -s $baseline && ! -L $baseline ]] || fail 'missing or invalid VM baseline'
+    exec 9>"$STATE_DIR/re-enroll.lock"
+    flock -n 9 || fail 'another re-enrollment is running'
+    stopped
+    work=$(mktemp -d "$STATE_DIR/re-enroll.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    cp "$baseline" "$work/previous"
+    cp "$VM_CONFIG" "$work/candidate"
+    if diff -u --label enrolled --label current "$work/previous" "$work/candidate"; then
+        echo 'VM baseline already current'
+        exit 0
+    else
+        [[ $? == 1 ]] || fail 'cannot compare VM configurations'
+    fi
+    vm_config_matches "$work/previous" "$work/candidate" review ||
+        fail 'protected fields, snapshots, pending changes or invalid configuration; refusing update'
+    read -r -p "Update VM $VMID baseline? Type yes: " answer
+    [[ $answer == yes ]] || fail 'cancelled'
+    stopped
+    cmp -s "$work/previous" "$baseline" && cmp -s "$work/candidate" "$VM_CONFIG" ||
+        fail 'configuration changed during review'
+    local backup
+    backup=$(mktemp "$baseline.bak.XXXXXXXX")
+    cp "$work/previous" "$backup"
+    chmod 600 "$work/candidate"
+    mv -T "$work/candidate" "$baseline"
+    printf 'VM %s baseline updated. Backup: %s\n' "$VMID" "$backup"
+)
+
 guard() {
     kernel_ok; profile_ok; artifact_ok
     if [[ -d /sys/module/$MODULE ]]; then
         [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'loaded module is not the enrolled guard interface'
     fi
-    [[ -f $STATE_DIR/expected-vm.conf ]] && cmp -s "$VM_CONFIG" "$STATE_DIR/expected-vm.conf" || fail 'VM configuration changed; re-enrollment required'
+    if ! cmp -s "$VM_CONFIG" "$STATE_DIR/expected-vm.conf"; then
+        vm_config_matches "$STATE_DIR/expected-vm.conf" "$VM_CONFIG" runtime ||
+            fail "VM configuration changed; review with idisp-ctl re-enroll $CONFIG"
+    fi
     [[ ! -e /run/qemu-server/$VMID.reboot ]] || fail 'PVE owns an explicit reboot request'
 }
 live() {
@@ -348,6 +419,10 @@ admin_main() {
     init_dirs() { install -d -m 0700 "$STATE_DIR" "$STATE_DIR/modules" "$STATE_DIR/install" "$STATE_DIR/boot" "$LOG_DIR"; }
     check_stopped_native() { kernel_ok; profile_ok; stopped; native_owners || fail 'native owners required'; }
     case $action in
+        re-enroll)
+            [[ $# == 2 ]] || fail 'usage: idisp-ctl re-enroll CONFIG'
+            re_enroll
+            ;;
         kernel-auto)
             kernel_ok; profile_ok; artifact_ok
             if [[ ! -e $STATE_DIR/kernels/$EXPECTED_KERNEL ]]; then kernel_record "$MODULE_FILE" imported-enrolled-artifact; fi

@@ -118,12 +118,12 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--config")) return shell_dispatch("runtime", argc, argv);
     if (argc > 1 && !strcmp(argv[1], "hook")) return shell_dispatch("hook", argc - 1, argv + 1);
-    const char *actions[] = {"check", "prepare", "activate", "enable", "disable", "inhibit", "status", "unlock", "rollback", "dkms-install", "dkms-status", "dkms-remove", "kernel-auto", "kernel-status", "kernel-approve"};
+    const char *actions[] = {"check", "prepare", "activate", "re-enroll", "enable", "disable", "inhibit", "status", "unlock", "rollback", "dkms-install", "dkms-status", "dkms-remove", "kernel-auto", "kernel-status", "kernel-approve"};
     for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++)
         if (argc > 1 && !strcmp(argv[1], actions[i])) return shell_dispatch("admin", argc, argv);
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         puts("usage: idisp-ctl ACTION CONFIG [ARG]\n"
-             "actions: check prepare activate enable disable inhibit status unlock rollback\n"
+             "actions: check prepare activate re-enroll enable disable inhibit status unlock rollback\n"
              "DKMS: dkms-install CONFIG SOURCE_ROOT | dkms-status CONFIG | dkms-remove CONFIG VERSION\n"
              "kernel selection: kernel-auto CONFIG | kernel-status CONFIG | kernel-approve CONFIG VALIDATED_MODULE\n"
              "internal interfaces: --config CONFIG ACTION [ARG]; hook CONFIG VMID PHASE\n"

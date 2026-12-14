@@ -85,7 +85,7 @@ CLOSE_TIMEOUT=120
 START_TIMEOUT=180
 ```
 
-配置使用 `KEY=value`，不含 Shell 命令、引号或带空格的路径。默认 snippets 存储为 `local`；`GATEWAY` 是可选健康检查地址。配置或 VM 参数变化需要重新核对登记内容，不能编辑 `expected-vm.conf` 绕过漂移检查。
+配置使用 `KEY=value`，不含 Shell 命令、引号或带空格的路径。默认 snippets 存储为 `local`；`GATEWAY` 是可选健康检查地址。光驱等允许项见 README，其他 VM 参数变化请停机后用 `idisp-ctl re-enroll CONFIG` 审阅，不能编辑 `expected-vm.conf` 绕过漂移检查。
 
 本机 `7.0.14-32-pve` 的批准对象 SHA256 为 `80cd29a64e574c263c9c1901b1f0e4f7ae8d578b00fd87d2371ec7e797a3a939`。通过 `idisp-ctl kernel-status /etc/pve-idisp-guard/102.conf` 查看实际解析结果。
 

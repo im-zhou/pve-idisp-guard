@@ -144,7 +144,11 @@ idisp-ctl unlock /etc/pve-idisp-guard/200.conf
 idisp-ctl unlock /etc/pve-idisp-guard/200.conf --reset-budget
 ```
 
-配置发生变化时需要重新登记，控制器不会在恢复过程中默许配置漂移。状态目录保存原始自有字段，日志目录保存每轮触发事件、dmesg、codec、引擎和范围检查。原始日志可能包含主机身份和 VM 配置，不应提交到公共仓库。
+允许增删 IDE、SATA、SCSI 虚拟光驱、更换 ISO、调整名称、备注、cores、memory、agent 和当前配置字段顺序。运行时不会自动改写基准。
+
+其他变更请在停机后执行 `idisp-ctl re-enroll /etc/pve-idisp-guard/200.conf`（替换 VMID）。在本机审阅完整差异，可能包含敏感信息。输入 `yes` 后备份旧基准并原子替换。该命令拒绝接受 hostpci 设备、args、hookscript、machine、bios 或快照区段的变化。请先处理待生效配置，审阅期间避免并发编辑或启动。
+
+状态目录保存原始自有字段，日志目录保存每轮触发事件、dmesg、codec、引擎和范围检查。原始日志可能包含主机身份和 VM 配置，不应提交到公共仓库。
 
 ```sh
 idisp-ctl disable /etc/pve-idisp-guard/200.conf

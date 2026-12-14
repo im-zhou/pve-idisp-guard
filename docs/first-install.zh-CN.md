@@ -291,7 +291,7 @@ idisp-ctl kernel-status "$IDISP_CONFIG"
 | `engine register map differs` / 引擎忙 / codec 超时 | 保留 dmesg、引擎及 codec 证据，停止设备测试；codec 成功不足以忽略引擎检查 |
 | seed、帧推进或显示路径检查失败 | 检查显示器连接、原生 i915 和实际管线；不要写入猜测的寄存器值 |
 | `installation already prepared` / 已有 hook | 查看首次登记与接入记录，确认是否在现有部署上误跑；不要删除记录或盲目替换 hook |
-| `VM configuration changed` | 比较本次变更和登记基线，安排审阅与重新登记，不覆盖 `expected-vm.conf` 以强行通过 |
+| `VM configuration changed` | 停机后执行 `idisp-ctl re-enroll CONFIG` 审阅非保护字段，不覆盖 `expected-vm.conf` 以强行通过 |
 | `auto` 没有当前内核批准记录 | 使用已验证内核，或完成新内核测试后明确登记；编译成功不等于批准 |
 | 服务 active，但 `locked=true` | 查看持久状态中的锁定原因及日志，先排查；重启服务不会清锁或补发启动 |
 | Windows 重启后只关机 | 检查控制器是否监控、锁定或被停用，以及是否收到重启意图、原生检查是否通过；不要反复强启 |

@@ -174,7 +174,11 @@ idisp-ctl unlock /etc/pve-idisp-guard/200.conf
 idisp-ctl unlock /etc/pve-idisp-guard/200.conf --reset-budget
 ```
 
-Configuration changes require re-enrollment; they are not silently accepted by a running recovery operation. Logs and original owned fields are retained under the configured state/log paths. These directories can contain host and guest identifiers and are excluded from source distributions.
+The guard tolerates changes to IDE/SATA/SCSI CD-ROMs (including ISO swaps), name, comments, description, cores, memory, agent and active key ordering. It never updates the baseline automatically.
+
+With the VM stopped, run `idisp-ctl re-enroll CONFIG` for other changes. Review the full diff locally (it may contain secrets) and type `yes` to back up and atomically replace the baseline. Changes to hostpci devices, args, hookscript, machine, BIOS or snapshot sections cannot be approved this way. Resolve pending changes first. Avoid concurrent PVE edits and starts during review.
+
+Logs and original owned fields are retained under the configured state/log paths. These directories can contain host and guest identifiers and are excluded from source distributions.
 
 ```sh
 idisp-ctl disable /etc/pve-idisp-guard/200.conf

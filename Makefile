@@ -31,6 +31,7 @@ check: userspace build/test-policy build/test-tasks build/idisp-ctl-test
 	./build/test-tasks
 	bash tests/test-shell.sh
 	bash tests/test-runtime.sh
+	bash tests/test-vm-config.sh
 	bash tests/test-control.sh
 	bash tests/test-kernels.sh
 build/idisp-daemon-test: $(COMMON) $(USER)/daemon.c $(USER)/guard.h | build

@@ -15,6 +15,7 @@ check() {
     cmp "$dir/expected" "$dir/actual"
 }
 # Metacharacters stay in argv; no shell command string is evaluated.
+check admin re-enroll /fixture/guest.conf
 check admin status '/fixture/space and $(touch SHOULD_NOT_EXIST); quote".conf'
 check runtime --config /fixture/guest.conf snapshot '/fixture/path with space'
 check hook /fixture/guest.conf 9001 post-pci-prepare
