@@ -29,7 +29,14 @@ int main(int argc, char **argv)
     FILE *stream=fdopen(dup(client),"r"); char line[16384];
     for (;;) {
         FILE *t=fopen(trigger,"r");
-        if(t){char kind[40]={0};fscanf(t,"%39s",kind);fclose(t);unlink(trigger);
+        if (t) {
+            char kind[40];
+            int fields = fscanf(t, "%39s", kind);
+            if (ferror(t)) { perror("read trigger"); fclose(t); return 2; }
+            fclose(t);
+            /* The writer may have opened the file but not written the event yet. */
+            if (fields != 1) { usleep(10000); continue; }
+            unlink(trigger);
             const char *event=!strcmp(kind,"reset")?"{\"event\":\"SHUTDOWN\",\"data\":{\"reason\":\"guest-reset\",\"guest\":true}}\r\n":
                 !strcmp(kind,"normal")?"{\"event\":\"SHUTDOWN\",\"data\":{\"reason\":\"guest-shutdown\",\"guest\":true}}\r\n":"";
             send(client,event,strlen(event),MSG_NOSIGNAL);break;
