@@ -24,6 +24,8 @@ struct qmp {
     json_object *events[IDISP_MAX_EVENTS];
     unsigned count;
 };
+bool help_flag(const char *);
+bool version_flag(const char *);
 uint64_t boot_seconds(void);
 int read_text(const char *, char *, size_t);
 int identity_read(pid_t, struct identity *);

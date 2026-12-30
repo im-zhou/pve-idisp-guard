@@ -7,7 +7,7 @@ _idisp_ctl() {
     COMPREPLY=()
     if (( COMP_CWORD == 1 )); then
         options="$actions help"
-        [[ $cur != -* ]] || options='-h --help'
+        [[ $cur != -* ]] || options='-h --help -v --version'
         mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
     elif [[ $action == help && $COMP_CWORD == 2 ]]; then
         mapfile -t COMPREPLY < <(compgen -W "$actions" -- "$cur")

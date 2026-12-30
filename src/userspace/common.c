@@ -14,6 +14,16 @@
 #include <time.h>
 #include <unistd.h>
 
+bool help_flag(const char *arg)
+{
+    return !strcmp(arg, "-h") || !strcmp(arg, "--help");
+}
+
+bool version_flag(const char *arg)
+{
+    return !strcmp(arg, "-v") || !strcmp(arg, "--version");
+}
+
 uint64_t boot_seconds(void)
 {
     struct timespec ts;

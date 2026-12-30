@@ -119,6 +119,18 @@ pve_reboot:
     return save_phase(s, p, state_path, "idle");
 }
 
+static void show_help(FILE *out)
+{
+    fputs("idisp-daemon - Monitor a Proxmox VE VM for display audio recovery\n\n"
+          "Usage: idisp-daemon --config FILE [--unlock [--reset-budget]]\n"
+          "       idisp-daemon help | -h | --help\n"
+          "       idisp-daemon -v | --version\n\n"
+          "Recovery options (root required)\n"
+          "  --config FILE   Absolute path to a root-owned VM configuration file.\n"
+          "  --unlock        Run health checks, clear the recovery lock and exit.\n"
+          "  --reset-budget  Also clear the restart count. Requires --unlock.\n", out);
+}
+
 int main(int argc, char **argv)
 {
     struct settings s;
@@ -127,8 +139,17 @@ int main(int argc, char **argv)
     struct identity watched = {0}, ignored = {0};
     char state_path[8192], lock_path[8192], boot[80], token[512] = "none", log[8192];
     bool unlock = false, reset_budget = false;
+    if (argc == 2 && (help_flag(argv[1]) || !strcmp(argv[1], "help"))) {
+        show_help(stdout);
+        return 0;
+    }
+    if (argc == 2 && version_flag(argv[1])) {
+        puts("idisp-daemon " IDISP_VERSION);
+        return 0;
+    }
     if (argc < 3 || strcmp(argv[1], "--config") || geteuid() || settings_load(argv[2], &s)) {
-        fprintf(stderr, "usage: idisp-daemon --config ROOT_OWNED_CONFIG [--unlock [--reset-budget]]\n"); return 2;
+        show_help(stderr);
+        return 2;
     }
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--unlock")) unlock = true;

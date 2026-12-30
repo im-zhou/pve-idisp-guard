@@ -118,11 +118,6 @@ static const struct admin_action actions[] = {
     {"driver-update", "CONFIG [--check]",       "Check or update the driver for this boot."},
 };
 
-static bool help_flag(const char *arg)
-{
-    return !strcmp(arg, "-h") || !strcmp(arg, "--help");
-}
-
 static void show_help(FILE *out, const struct admin_action *action)
 {
     if (action) {
@@ -131,7 +126,8 @@ static void show_help(FILE *out, const struct admin_action *action)
         fputs("idisp-ctl - Manage Intel display audio recovery on Proxmox VE\n\n"
               "Usage: idisp-ctl ACTION CONFIG [ARG]\n"
               "       idisp-ctl help [ACTION]\n"
-              "       idisp-ctl [-h | --help]\n\n"
+              "       idisp-ctl -h | --help\n"
+              "       idisp-ctl -v | --version\n\n"
               "Management commands (root required)\n", out);
         for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
             const struct admin_action *a = &actions[i];
@@ -171,6 +167,10 @@ int main(int argc, char **argv)
 {
     if (argc < 2 || (argc == 2 && (help_flag(argv[1]) || !strcmp(argv[1], "help")))) {
         show_help(stdout, NULL);
+        return 0;
+    }
+    if (argc == 2 && version_flag(argv[1])) {
+        puts("idisp-ctl " IDISP_VERSION);
         return 0;
     }
     if (!strcmp(argv[1], "--config")) return shell_dispatch("runtime", argc, argv);

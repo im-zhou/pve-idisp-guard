@@ -15,6 +15,9 @@ DESTDIR ?=
 .PHONY: all userspace check check-integration install install-control clean dist
 all: userspace
 userspace: build/idisp-daemon build/idisp-ctl
+CLI_TARGETS = build/idisp-daemon build/idisp-ctl build/idisp-daemon-test build/idisp-ctl-test
+$(CLI_TARGETS): VERSION
+$(CLI_TARGETS): override CPPFLAGS += -DIDISP_VERSION='"$(file <VERSION)"'
 build:
 	mkdir -p build
 export TMPDIR := $(CURDIR)/build

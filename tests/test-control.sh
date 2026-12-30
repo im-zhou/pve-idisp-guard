@@ -29,11 +29,27 @@ check admin driver-update /fixture/guest.conf --check
 for action in kernel-auto kernel-approve kernel-status rollback; do
     if build/idisp-ctl-test "$action" /fixture/guest.conf 2>/dev/null; then exit 1; fi
 done
-build/idisp-ctl --help > "$dir/help"
-grep -F 'driver-update CONFIG' "$dir/help" >/dev/null
-grep -F '/opt/pve-idisp-guard/config/<VMID>.conf' "$dir/help" >/dev/null
-build/idisp-ctl | cmp - "$dir/help"
-for alias in -h help; do build/idisp-ctl "$alias" | cmp - "$dir/help"; done
+version=$(cat VERSION)
+for name in idisp-ctl idisp-daemon; do
+    bin=$PWD/build/$name
+    "$bin" --help > "$dir/$name.help"
+    grep -F "Usage: $name" "$dir/$name.help" >/dev/null
+    grep -F -- '-v | --version' "$dir/$name.help" >/dev/null
+    for alias in -h help; do "$bin" "$alias" | cmp - "$dir/$name.help"; done
+    printf '%s %s\n' "$name" "$version" > "$dir/expected"
+    for flag in -v --version; do
+        (cd "$dir" && "$bin" "$flag") 2> "$dir/error" | cmp - "$dir/expected"
+        [[ ! -s $dir/error ]]
+        rc=0; "$bin" "$flag" extra > "$dir/out" 2> "$dir/error" || rc=$?
+        [[ $rc == 2 && ! -s $dir/out ]]
+    done
+done
+grep -F -- '--config FILE [--unlock [--reset-budget]]' "$dir/idisp-daemon.help" >/dev/null
+rc=0; build/idisp-daemon > "$dir/out" 2> "$dir/error" || rc=$?
+[[ $rc == 2 && ! -s $dir/out && -s $dir/error ]]
+grep -F 'driver-update CONFIG' "$dir/idisp-ctl.help" >/dev/null
+grep -F '/opt/pve-idisp-guard/config/<VMID>.conf' "$dir/idisp-ctl.help" >/dev/null
+build/idisp-ctl | cmp - "$dir/idisp-ctl.help"
 build/idisp-ctl help unlock > "$dir/unlock"
 grep -F 'unlock CONFIG [--reset-budget]' "$dir/unlock" >/dev/null
 build/idisp-ctl unlock -h | cmp - "$dir/unlock"

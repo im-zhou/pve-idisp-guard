@@ -19,7 +19,20 @@
 
 ## 运维
 
-用 `idisp-ctl` 查看命令列表，`idisp-ctl help unlock` 查看用法，均无需 root
+### 帮助与版本
+
+两个程序均可用 `help`、`-h` 或 `--help` 查看帮助，用 `-v` 或 `--version` 查看当前可执行文件的版本。这些查询无需 root 或 VM 配置
+
+```sh
+idisp-ctl help
+idisp-ctl -v
+/opt/pve-idisp-guard/bin/idisp-daemon --help
+/opt/pve-idisp-guard/bin/idisp-daemon -v
+```
+
+直接运行 `idisp-ctl` 也会列出命令，使用 `idisp-ctl help unlock` 查看单个命令的用法
+
+### 管理虚拟机
 
 示例使用 VM 200 和驱动版本 0.6.2，请按实际情况替换，以下两种配置写法等效
 

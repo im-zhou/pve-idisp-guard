@@ -19,7 +19,20 @@ DKMS is required. Validate other hardware and kernels separately.
 
 ## Operations
 
-List commands with `idisp-ctl` or check usage with `idisp-ctl help unlock`. Neither requires root.
+### Help and version
+
+Both programs accept `help`, `-h` or `--help` for usage and `-v` or `--version` for the version of the executable you run. These queries require neither root nor a VM configuration.
+
+```sh
+idisp-ctl help
+idisp-ctl -v
+/opt/pve-idisp-guard/bin/idisp-daemon --help
+/opt/pve-idisp-guard/bin/idisp-daemon -v
+```
+
+Running `idisp-ctl` alone also lists commands. Use `idisp-ctl help unlock` for help with a single command.
+
+### VM management
 
 Replace VM 200 and driver version 0.6.2 with your own values. These two commands select the same VM.
 
