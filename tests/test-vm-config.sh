@@ -31,6 +31,24 @@ sed -i 's/none,/local:iso\/guest.iso,/' "$VM_CONFIG"
 vm_config_matches "$old" "$VM_CONFIG" runtime
 sed -i '/^ide2:/d' "$VM_CONFIG"
 vm_config_matches "$old" "$VM_CONFIG" runtime
+# Host startup settings can change independently, even with a CD-ROM removal.
+(
+    old=$STATE_DIR/before-schedule
+    VM_CONFIG=$STATE_DIR/after-schedule
+    cp "$STATE_DIR/expected-vm.conf" "$old"
+    printf '%s\n' 'boot: order=scsi0;ide2' 'startup: order=2' >> "$old"
+    { cat "$old"; echo 'onboot: 1'; } > "$VM_CONFIG"
+    vm_config_matches "$old" "$VM_CONFIG" runtime
+    sed -i 's/^startup:.*/startup: order=2,up=20/; /^ide2:/d; s/;ide2$//' "$VM_CONFIG"
+    vm_config_matches "$old" "$VM_CONFIG" runtime
+    vm_config_matches "$VM_CONFIG" "$old" runtime
+    sed -i 's/order=scsi0/order=net0;scsi0/' "$VM_CONFIG"
+    reject runtime
+    sed -i 's/order=net0;scsi0/order=scsi0/; s/^hostpci0:.*/hostpci0: 0000:04:00.0/' "$VM_CONFIG"
+    reject runtime
+    { cat "$old"; echo 'startup: order=4'; } > "$VM_CONFIG"
+    reject runtime
+)
 # VM 102: PVE also removed ide2 from boot when detaching the ISO drive.
 (
     old=$STATE_DIR/with-cd

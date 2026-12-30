@@ -31,4 +31,41 @@ IDISP_TEST_COUNTER=$dir/counter bash -c '
 ' > "$dir/deferred-codec.json"
 [[ $(cat "$dir/counter") == 2 ]]
 jq -e 'length==2' "$dir/deferred-codec.json" > /dev/null
+# Exercise the real shell dispatch with a temporary marker and fake hardware.
+# Use a child shell so errexit still applies inside guard/live.
+touch "$dir/current" "$dir/expected-vm.conf" "$dir/reboot"
+run_reboot_check() {
+    bash -ec '
+        source runtime/idisp-functions.sh
+        STATE_DIR=$1 VM_CONFIG=$1/current
+        DRIVER=test MODULE=idisp_test_fixture GPU_BDF=gpu HDA_BDF=hda
+        require_root() { :; }; load_config() { :; }
+        pve_reboot_pending() { [[ -e $STATE_DIR/reboot ]]; }
+        kernel_ok() { :; }; profile_ok() { :; }; artifact_ok() { :; }
+        owner() { echo test; }
+        cat() {
+            case $1 in
+                */parameters/mode) echo guard ;;
+                */parameters/faulted) echo "${TEST_FAULT:-N}" ;;
+                *) exit 2 ;;
+            esac
+        }
+        shift
+        runtime_main --config /fixture "$@"
+    ' _ "$dir" "$@"
+}
+run_reboot_check guard watch
+run_reboot_check live watch
+for action in guard live health start unlock-check; do
+    rc=0
+    run_reboot_check "$action" > "$dir/$action.log" 2>&1 || rc=$?
+    [[ $rc == 75 ]]
+done
+rc=0
+TEST_FAULT=Y run_reboot_check live watch > "$dir/fault.log" 2>&1 || rc=$?
+[[ $rc == 1 ]]
+grep -q 'private driver fault latch set' "$dir/fault.log"
+unlink "$dir/reboot"
+run_reboot_check guard
+run_reboot_check live
 echo "Runtime regression checks passed; evidence: $dir"

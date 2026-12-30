@@ -14,6 +14,10 @@
 static volatile sig_atomic_t stopping;
 static void stop_handler(int signal_number) { (void)signal_number; stopping = 1; }
 
+/* guard/health defer to a pending PVE reboot. At the final start gate an
+ * operator stop may also cancel the request with this status. */
+enum { RUNTIME_CANCELLED = 75 };
+
 static int save_phase(const struct settings *s, struct policy *p, const char *path, const char *phase)
 {
     snprintf(p->phase, sizeof(p->phase), "%s", phase);
@@ -50,6 +54,9 @@ static int recover(const struct settings *s, struct policy *p, const char *state
     if (snprintf(log, sizeof(log), "%s/runtime.log", dir) >= (int)sizeof(log) ||
         snprintf(record, sizeof(record), "%s/trigger.json", dir) >= (int)sizeof(record) ||
         atomic_json(record, event)) return latch(s, p, state_path, "cannot-save-trigger");
+    int rc = runtime_call(s, "guard", NULL, log);
+    if (rc == RUNTIME_CANCELLED) goto pve_reboot;
+    if (rc) return latch(s, p, state_path, "configuration-or-kernel-changed");
     policy_prune(p, begin, s->window);
     if (p->count >= s->limit) return latch(s, p, state_path, "restart-rate-limit");
     if (save_phase(s, p, state_path, "backoff")) return -1;
@@ -68,7 +75,9 @@ static int recover(const struct settings *s, struct policy *p, const char *state
             event_log(s, "restart-cancelled", "new-process-started-externally");
             return save_phase(s, p, state_path, "idle");
         }
-        if (runtime_call(s, "guard", NULL, log)) return latch(s, p, state_path, "configuration-or-kernel-changed");
+        rc = runtime_call(s, "guard", NULL, log);
+        if (rc == RUNTIME_CANCELLED) goto pve_reboot;
+        if (rc) return latch(s, p, state_path, "configuration-or-kernel-changed");
         struct identity old_check;
         bool old_gone = identity_read(old.pid, &old_check) || !identity_equal(old_check, old);
         if (!present && old_gone && boot_seconds() >= ready_at && !runtime_call(s, "ready", NULL, log)) break;
@@ -76,8 +85,11 @@ static int recover(const struct settings *s, struct policy *p, const char *state
         sleep(1);
     }
     if (stopping) return save_phase(s, p, state_path, "idle");
-    if (save_phase(s, p, state_path, "health") || runtime_call(s, "health", dir, log))
+    if (save_phase(s, p, state_path, "health"))
         return latch(s, p, state_path, "native-health-check-failed");
+    rc = runtime_call(s, "health", dir, log);
+    if (rc == RUNTIME_CANCELLED) goto pve_reboot;
+    if (rc) return latch(s, p, state_path, "native-health-check-failed");
     if (stop_token(s, current_token, sizeof(current_token))) return latch(s, p, state_path, "task-read-failed");
     if (strcmp(token, current_token) || stopping) {
         event_log(s, "restart-cancelled", "operator-stop-after-health");
@@ -87,17 +99,21 @@ static int recover(const struct settings *s, struct policy *p, const char *state
     /* Reserve and fsync the attempt before launching a CLI. Never resume an
      * interrupted launch automatically after a daemon or host restart. */
     if (save_phase(s, p, state_path, "start")) return -1;
-    int rc = runtime_call(s, "start", token, log);
-    if (rc == 75) {
-        event_log(s, "restart-cancelled", "operator-stop-at-start-gate");
+    rc = runtime_call(s, "start", token, log);
+    if (rc == RUNTIME_CANCELLED) {
+        event_log(s, "restart-cancelled", "operator-stop-or-pve-reboot-at-start-gate");
         return save_phase(s, p, state_path, "idle");
     }
     if (rc) return latch(s, p, state_path, "qm-start-failed-no-retry");
     struct identity next;
-    if (identity_current(s, &next) != 1 || identity_equal(next, old) || runtime_call(s, "live", NULL, log))
+    if (identity_current(s, &next) != 1 || identity_equal(next, old) || runtime_call(s, "live", "watch", log))
         return latch(s, p, state_path, "new-process-health-failed");
     event_log(s, "recovered", dir);
     return save_phase(s, p, state_path, "watch");
+
+pve_reboot:
+    event_log(s, "restart-cancelled", "pve-owns-reboot");
+    return save_phase(s, p, state_path, "idle");
 }
 
 int main(int argc, char **argv)
@@ -161,7 +177,7 @@ int main(int argc, char **argv)
             qmp_close(&q); watched.pid = 0;
             /* Startup is already protected by the installed QEMU -action
              * argument; reconnecting here is not the pre-reset barrier. */
-            if (runtime_call(&s, "guard", NULL, log)) { if (latch(&s, &p, state_path, "initial-guard-failed")) break; continue; }
+            if (runtime_call(&s, "guard", "watch", log)) { if (latch(&s, &p, state_path, "initial-guard-failed")) break; continue; }
             if (qmp_open(&q, &s, current)) { sleep(1); continue; }
             if (qmp_action(&q, "shutdown")) {
                 qmp_close(&q); if (latch(&s, &p, state_path, "cannot-arm-qmp")) break; continue;
@@ -200,7 +216,7 @@ int main(int argc, char **argv)
         }
         if (watched.pid && boot_seconds() - guard_at >= 5) {
             guard_at = boot_seconds();
-            if (runtime_call(&s, "live", NULL, log)) {
+            if (runtime_call(&s, "live", "watch", log)) {
                 qmp_close(&q); watched.pid = 0;
                 if (latch(&s, &p, state_path, "live-health-check-failed")) break;
             }

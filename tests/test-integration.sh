@@ -30,6 +30,14 @@ b=$(dirname -- "$3")
 # argv: --config /case/config ACTION [ARG]
 b=$(dirname -- "$2")
 echo "$3" >> "$b/calls"
+if [[ $3 == live && -e $b/FAIL_LIVE ]]; then exit 1; fi
+if [[ -e $b/PVE_REBOOT_AT_$3 ]]; then touch "$b/PVE_REBOOT"; fi
+if [[ -e $b/PVE_REBOOT ]]; then
+    case $3 in
+        guard|live) [[ ${4:-} == watch ]] || exit 75 ;;
+        health|start) exit 75 ;;
+    esac
+fi
 if [[ $3 == health && -e $b/FAIL_HEALTH ]]; then exit 1; fi
 if [[ $3 == start ]]; then
     [[ ! -e $b/FAIL_START ]] || exit 1
@@ -56,6 +64,9 @@ START_TIMEOUT=5
 CONFIG
     chmod 600 "$case_dir/config"
     export IDISP_TEST_TASK_DIR=$case_dir/tasks FIXTURE_BINARY=$root/build/qmp-fixture
+    start_fixture
+}
+start_fixture() {
     "$FIXTURE_BINARY" "$case_dir/idisp.sock" "$case_dir/vm.pid" "$case_dir/trigger" </dev/null > "$case_dir/fixture.log" 2>&1 &
     fixture=$!
     wait_for test -f "$case_dir/vm.pid"
@@ -65,6 +76,39 @@ launch() {
     wait_for armed 1
 }
 setup normal; launch; echo normal > "$case_dir/trigger"; wait_for phase idle; starts 0; cleanup; controller=
+# A PVE-initiated reboot can span the first arm and a periodic live probe.
+# qmeventd starts the replacement. The next guest reset still recovers once.
+setup pve-reboot; touch "$case_dir/PVE_REBOOT"; launch
+wait_for grep -qx live "$case_dir/calls"
+echo normal > "$case_dir/trigger"; wait_for phase idle; wait "$fixture"; starts 0
+unlink "$case_dir/PVE_REBOOT"; start_fixture; wait_for armed 2
+echo reset > "$case_dir/trigger"; wait_for armed 3; starts 1
+phase watch; cleanup; controller=
+# A reset-intent event racing a pending qm reboot must not consume a start.
+setup pve-reset-race; launch; touch "$case_dir/PVE_REBOOT"
+echo reset > "$case_dir/trigger"; wait_for phase idle; starts 0
+grep -q 'pve-owns-reboot' "$case_dir/log/events.jsonl"
+jq -e '.locked == false and (.attempts | length) == 0' "$case_dir/state/recovery-state.json" >/dev/null
+cleanup; controller=
+setup pve-backoff; launch; echo reset > "$case_dir/trigger"; wait_for phase backoff
+touch "$case_dir/PVE_REBOOT"; wait_for phase idle; starts 0
+grep -q 'pve-owns-reboot' "$case_dir/log/events.jsonl"
+cleanup; controller=
+setup pve-health; touch "$case_dir/PVE_REBOOT_AT_health"; launch
+echo reset > "$case_dir/trigger"; wait_for phase idle; starts 0
+jq -e '.locked == false and (.attempts | length) == 0' "$case_dir/state/recovery-state.json" >/dev/null
+cleanup; controller=
+# Cancellation at the final gate keeps the already persisted reservation.
+setup pve-start; touch "$case_dir/PVE_REBOOT_AT_start"; launch
+echo reset > "$case_dir/trigger"; wait_for phase idle; starts 1
+[[ ! -f $case_dir/vm.pid ]]
+jq -e '.locked == false and (.attempts | length) == 1' "$case_dir/state/recovery-state.json" >/dev/null
+cleanup; controller=
+setup live-failure; touch "$case_dir/PVE_REBOOT" "$case_dir/FAIL_LIVE"; launch
+wait_for phase locked; starts 0
+[[ $(jq -r .reason "$case_dir/state/recovery-state.json") == live-health-check-failed ]]
+cleanup; controller=
+echo 'PVE reboot checks passed: monitor, external restart, guest recovery, reset race, cancellation at backoff/health/start, live fault lock'
 setup rotated-index; mv "$case_dir/tasks/index" "$case_dir/tasks/index.1"
 launch; echo reset > "$case_dir/trigger"; wait_for starts 1; wait_for armed 2
 phase watch; cleanup; controller=

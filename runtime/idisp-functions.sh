@@ -166,7 +166,8 @@ vm_config_matches() {
                 if ($0 ~ /:[[:space:]]*$/) exit 1
             } else {
                 if (policy == "review") next
-                if (key ~ /^(name|description|cores|memory|agent)$/) next
+                # PVE host boot scheduling does not change the guest boot order.
+                if (key ~ /^(name|description|cores|memory|agent|onboot|startup)$/) next
                 if (key == "boot") { boot[file] = $0; next }
                 if (key ~ /^(ide|sata|scsi)[0-9]+$/ && /,media=cdrom(,|$)/) {
                     cdrom[file,key] = 1
@@ -221,6 +222,7 @@ re_enroll() (
     printf 'VM %s baseline updated. Backup: %s\n' "$VMID" "$backup"
 )
 
+pve_reboot_pending() { [[ -e /run/qemu-server/$VMID.reboot ]]; }
 guard() {
     kernel_ok; profile_ok; artifact_ok
     if [[ -d /sys/module/$MODULE ]]; then
@@ -230,10 +232,15 @@ guard() {
         vm_config_matches "$STATE_DIR/expected-vm.conf" "$VM_CONFIG" runtime ||
             fail "VM configuration changed; review with idisp-ctl re-enroll $CONFIG"
     fi
-    [[ ! -e /run/qemu-server/$VMID.reboot ]] || fail 'PVE owns an explicit reboot request'
+    # qm reboot creates this marker before asking the guest to shut down.
+    # Keep observing the guest, but never race qmeventd for the next start.
+    if [[ ${1:-} != watch ]] && pve_reboot_pending; then
+        printf 'idisp: PVE owns an explicit reboot request\n' >&2
+        return 75
+    fi
 }
 live() {
-    guard
+    guard "${1:-}"
     [[ $(owner "$GPU_BDF") == "$DRIVER" && $(owner "$HDA_BDF") == "$DRIVER" ]] || fail 'VM does not own the enrolled pair'
     [[ $(cat /sys/module/"$MODULE"/parameters/faulted) == N ]] || fail 'private driver fault latch set'
     [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'private module is not in guard mode'
@@ -625,8 +632,8 @@ runtime_main() {
     [[ ${1:-} == --config && $# -ge 3 ]] || { echo 'usage: idisp-ctl --config FILE ACTION [ARG]' >&2; exit 2; }
     load_config "$2"; action=$3; arg=${4:-}
     case $action in
-        guard) [[ ! -e $STATE_DIR/INHIBIT ]]; guard ;;
-        live) live ;;
+        guard) [[ ! -e $STATE_DIR/INHIBIT ]]; guard "$arg" ;;
+        live) live "$arg" ;;
         ready) stopped; native_owners ;;
         snapshot) snapshot "$arg" ;;
         scope-check) scope_check "$arg" ;;

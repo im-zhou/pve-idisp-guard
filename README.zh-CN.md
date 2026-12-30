@@ -37,6 +37,8 @@ Windows 正常重启会先执行设备省电关闭，状态与宿主 `qm stop` �
 
 普通 Windows 关机、`qm stop`、信号退出或 QMP 连接断开均不构成自动启动依据。服务启动时发现 VM 已停止，只进入等待状态。控制器不会主动强停 VM，也不会向 VM 进程发送信号。
 
+PVE 界面“重启”或 `qm reboot` 由 PVE 接管。存在 `/run/qemu-server/<VMID>.reboot` 时，控制器继续监听并检查设备，自动恢复让出启动权。PVE 完成重启后，控制器会监听新的 QEMU 进程。
+
 事件监听使用专用 Unix QMP socket，避免占用 PVE 主管理通道。
 
 ## 恢复策略
@@ -144,7 +146,9 @@ idisp-ctl unlock /etc/pve-idisp-guard/200.conf
 idisp-ctl unlock /etc/pve-idisp-guard/200.conf --reset-budget
 ```
 
-允许增删 IDE、SATA、SCSI 虚拟光驱及其对应的启动顺序条目（其他设备顺序须保持不变）、更换 ISO、调整名称、备注、cores、memory、agent 和当前配置字段顺序。运行时不会自动改写基准。
+允许增删 IDE、SATA、SCSI 虚拟光驱及其对应的启动顺序条目（其他设备顺序须保持不变）、更换 ISO、调整名称、备注、cores、memory、agent、宿主开机调度（`onboot`、`startup`）和当前配置字段顺序。运行时不会自动改写基准。
+
+更新程序或重新登记配置后，已有锁定仍会保留。用 `idisp-ctl status` 检查 `locked` 和 `phase`。确认故障已排除后，按上面的步骤显式解锁。正在运行的 VM 应显示 `locked=false`、`phase=watch`，并在日志中出现新的 `armed` 事件。
 
 其他变更请在停机后执行 `idisp-ctl re-enroll /etc/pve-idisp-guard/200.conf`（替换 VMID）。在本机审阅完整差异，可能包含敏感信息。输入 `yes` 后备份旧基准并原子替换。该命令拒绝接受 hostpci 设备、args、hookscript、machine、bios 或快照区段的变化。请先处理待生效配置，审阅期间避免并发编辑或启动。
 

@@ -41,6 +41,8 @@ A running guest HDA command ring is not a safe boundary for an independent GPU r
 
 Normal guest shutdown, `qm stop`, signals and connection loss do not authorize a start. The controller never starts a stopped VM merely because its service started. It never issues `qm stop` or signals a VM process.
 
+PVE owns reboots requested through its UI or `qm reboot`. While `/run/qemu-server/<VMID>.reboot` exists, the controller continues monitoring device health and defers startup to PVE. It attaches to the new QEMU process after the restart.
+
 PVE's primary QMP socket remains available to PVE. A long-lived listener must use the separate event socket.
 
 ## Recovery policy
@@ -174,7 +176,9 @@ idisp-ctl unlock /etc/pve-idisp-guard/200.conf
 idisp-ctl unlock /etc/pve-idisp-guard/200.conf --reset-budget
 ```
 
-The guard tolerates changes to IDE/SATA/SCSI CD-ROMs (including ISO swaps and matching boot order entries for added or removed drives), name, comments, description, cores, memory, agent and active key ordering. It never updates the baseline automatically.
+The guard tolerates changes to IDE/SATA/SCSI CD-ROMs (including ISO swaps and matching boot order entries for added or removed drives), name, comments, description, cores, memory, agent, host startup scheduling (`onboot`, `startup`) and active key ordering. It never updates the baseline automatically.
+
+Updates and re-enrollment preserve existing locks. Check `locked` and `phase` with `idisp-ctl status`. After resolving the cause, explicitly unlock as shown above. For a running VM, verify `locked=false`, `phase=watch` and a fresh `armed` event.
 
 With the VM stopped, run `idisp-ctl re-enroll CONFIG` for other changes. Review the full diff locally (it may contain secrets) and type `yes` to back up and atomically replace the baseline. Changes to hostpci devices, args, hookscript, machine, BIOS or snapshot sections cannot be approved this way. Resolve pending changes first. Avoid concurrent PVE edits and starts during review.
 
