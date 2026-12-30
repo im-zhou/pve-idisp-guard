@@ -89,14 +89,67 @@ static int descendant(pid_t ancestor, unsigned long long start)
 }
 
 #ifndef IDISP_FUNCTIONS_PATH
-#define IDISP_FUNCTIONS_PATH "/usr/libexec/pve-idisp-guard/idisp-functions.sh"
+#define IDISP_FUNCTIONS_PATH "/opt/pve-idisp-guard/bin/idisp-functions.sh"
 #endif
 #ifndef IDISP_CTL_PATH
-#define IDISP_CTL_PATH "/usr/sbin/idisp-ctl"
+#define IDISP_CTL_PATH "/opt/pve-idisp-guard/bin/idisp-ctl"
 #endif
 #ifndef IDISP_DAEMON_PATH
-#define IDISP_DAEMON_PATH "/usr/libexec/pve-idisp-guard/idisp-daemon"
+#define IDISP_DAEMON_PATH "/opt/pve-idisp-guard/bin/idisp-daemon"
 #endif
+
+struct admin_action {
+    const char *name, *args, *description;
+};
+
+static const struct admin_action actions[] = {
+    {"status",        "CONFIG",                 "Show service and recovery state."},
+    {"check",         "CONFIG",                 "Check kernel and hardware compatibility."},
+    {"prepare",       "CONFIG",                 "Prepare boot state with the VM stopped."},
+    {"activate",      "CONFIG [--replace-hook]", "Set up passthrough, QEMU and the VM hook."},
+    {"re-enroll",     "CONFIG",                 "Review changes and update the VM baseline."},
+    {"enable",        "CONFIG",                 "Enable and start the recovery service."},
+    {"disable",       "CONFIG",                 "Stop and disable the recovery service."},
+    {"inhibit",       "CONFIG",                 "Suspend recovery until unlocked."},
+    {"unlock",        "CONFIG [--reset-budget]", "Unlock recovery. Keep the budget by default."},
+    {"dkms-install",  "CONFIG SOURCE_ROOT",     "Build and install the driver from source."},
+    {"dkms-status",   "CONFIG",                 "Show DKMS status and the selected module."},
+    {"dkms-remove",   "CONFIG VERSION",         "Remove a DKMS version from all kernels."},
+    {"driver-update", "CONFIG [--check]",       "Check or update the driver for this boot."},
+};
+
+static bool help_flag(const char *arg)
+{
+    return !strcmp(arg, "-h") || !strcmp(arg, "--help");
+}
+
+static void show_help(FILE *out, const struct admin_action *action)
+{
+    if (action) {
+        fprintf(out, "Usage: idisp-ctl %s %s\n%s\n", action->name, action->args, action->description);
+    } else {
+        fputs("idisp-ctl - Manage Intel display audio recovery on Proxmox VE\n\n"
+              "Usage: idisp-ctl ACTION CONFIG [ARG]\n"
+              "       idisp-ctl help [ACTION]\n"
+              "       idisp-ctl [-h | --help]\n\n"
+              "Management commands (root required)\n", out);
+        for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
+            const struct admin_action *a = &actions[i];
+            fprintf(out, "  %s %-*s  %s\n", a->name, 31 - (int)strlen(a->name), a->args, a->description);
+        }
+    }
+    fputs("\nCONFIG is a VMID (100..999999, no leading zeros) or a file path.\n"
+          "A VMID selects /opt/pve-idisp-guard/config/<VMID>.conf and must match\n"
+          "the VMID inside. Both activate and enable require this default path.\n"
+          "Stop the VM before prepare, activate, re-enroll or driver-update.\n", out);
+    if (!action)
+        fputs("\nExamples\n"
+              "  idisp-ctl status 102\n"
+              "  idisp-ctl status /opt/pve-idisp-guard/config/102.conf\n"
+              "  idisp-ctl driver-update 102 --check\n"
+              "\nNative query: codec BDF VENDOR0 VENDOR2\n"
+              "Internal interfaces: --config FILE ACTION [ARG] | hook FILE VMID PHASE\n", out);
+}
 
 static int shell_dispatch(const char *mode, int argc, char **argv)
 {
@@ -116,20 +169,26 @@ static int shell_dispatch(const char *mode, int argc, char **argv)
 }
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "--config")) return shell_dispatch("runtime", argc, argv);
-    if (argc > 1 && !strcmp(argv[1], "hook")) return shell_dispatch("hook", argc - 1, argv + 1);
-    const char *actions[] = {"check", "prepare", "activate", "re-enroll", "enable", "disable", "inhibit", "status", "unlock", "rollback", "dkms-install", "dkms-status", "dkms-remove", "kernel-auto", "kernel-status", "kernel-approve", "driver-update"};
-    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++)
-        if (argc > 1 && !strcmp(argv[1], actions[i])) return shell_dispatch("admin", argc, argv);
-    if (argc == 2 && !strcmp(argv[1], "--help")) {
-        puts("usage: idisp-ctl ACTION CONFIG [ARG]\n"
-             "actions: check prepare activate re-enroll enable disable inhibit status unlock rollback\n"
-             "DKMS: dkms-install CONFIG SOURCE_ROOT | dkms-status CONFIG | dkms-remove CONFIG VERSION\n"
-             "stopped VM: driver-update CONFIG [--check | --rollback] (current boot only)\n"
-             "kernel selection: kernel-auto CONFIG | kernel-status CONFIG | kernel-approve CONFIG VALIDATED_MODULE\n"
-             "internal interfaces: --config CONFIG ACTION [ARG]; hook CONFIG VMID PHASE\n"
-             "native query: codec BDF VENDOR0 VENDOR2");
+    if (argc < 2 || (argc == 2 && (help_flag(argv[1]) || !strcmp(argv[1], "help")))) {
+        show_help(stdout, NULL);
         return 0;
+    }
+    if (!strcmp(argv[1], "--config")) return shell_dispatch("runtime", argc, argv);
+    if (!strcmp(argv[1], "hook")) return shell_dispatch("hook", argc - 1, argv + 1);
+    bool topic = argc == 3 && !strcmp(argv[1], "help");
+    const char *name = topic ? argv[2] : argv[1];
+    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
+        if (strcmp(name, actions[i].name)) continue;
+        if (argc == 2) { show_help(stderr, &actions[i]); return 2; }
+        bool help = topic;
+        for (int j = 2; j < argc; j++) {
+            if (help_flag(argv[j])) help = true;
+        }
+        if (help) {
+            show_help(stdout, &actions[i]);
+            return 0;
+        }
+        return shell_dispatch("admin", argc, argv);
     }
     if (argc == 3 && !strcmp(argv[1], "identity")) {
         struct settings s = {0}; struct identity id;
@@ -149,6 +208,10 @@ int main(int argc, char **argv)
         struct settings s = {.vmid = (unsigned)strtoul(argv[2], NULL, 10)}; char token[512];
         if (s.vmid < 100 || stop_token(&s, token, sizeof(token))) return 1;
         puts(token); return 0;
+    }
+    if (strcmp(argv[1], "codec") && strcmp(argv[1], "pci-command") && strcmp(argv[1], "action")) {
+        fprintf(stderr, "Unknown command or invalid arguments: %s\nTry 'idisp-ctl help'.\n", name);
+        return 2;
     }
     if (geteuid()) { fprintf(stderr, "root required\n"); return 2; }
     if (argc == 5 && !strcmp(argv[1], "codec")) return codec(argv[2], argv[3], argv[4]);

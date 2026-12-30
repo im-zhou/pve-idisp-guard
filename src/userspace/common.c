@@ -103,7 +103,8 @@ int settings_load(const char *path, struct settings *s)
     memset(s, 0, sizeof(*s));
     s->limit = 3; s->window = 600; s->delay = 5; s->delay_max = 120;
     s->stable = 300; s->close_timeout = 120; s->start_timeout = 180;
-    strcpy(s->runtime, "/usr/sbin/idisp-ctl");
+    s->history_keep = 3;
+    strcpy(s->runtime, "/opt/pve-idisp-guard/bin/idisp-ctl");
     if (text_setting(s->config, sizeof(s->config), path) || lstat(path, &st) ||
         !S_ISREG(st.st_mode) || st.st_uid || (st.st_mode & 022)) return -1;
     f = fopen(path, "re");
@@ -120,12 +121,13 @@ int settings_load(const char *path, struct settings *s)
         NUM("VMID", vmid) NUM("RESTART_LIMIT", limit) NUM("RESTART_WINDOW", window)
         NUM("BACKOFF_INITIAL", delay) NUM("BACKOFF_MAX", delay_max)
         NUM("STABLE_SECONDS", stable) NUM("CLOSE_TIMEOUT", close_timeout) NUM("START_TIMEOUT", start_timeout)
-        TEXT("STATE_DIR", state) TEXT("LOG_DIR", logs) TEXT("RUNTIME", runtime)
-        TEXT("QMP_SOCKET", socket) TEXT("PID_FILE", pidfile)
+        NUM("HISTORY_KEEP", history_keep)
+#ifdef IDISP_TESTING
+        TEXT("RUNTIME", runtime) TEXT("QMP_SOCKET", socket) TEXT("PID_FILE", pidfile)
+#endif
         /* Hardware fields are checked by the control program's runtime gate. */
-        if (!strcmp(line, "PROFILE") || !strcmp(line, "EXPECTED_KERNEL") ||
-            !strcmp(line, "GPU_BDF") || !strcmp(line, "HDA_BDF") ||
-            !strcmp(line, "MODULE_SHA256") || !strcmp(line, "STORAGE") || !strcmp(line, "GATEWAY")) continue;
+        if (!strcmp(line, "PROFILE") || !strcmp(line, "GPU_BDF") || !strcmp(line, "HDA_BDF") ||
+            !strcmp(line, "STORAGE") || !strcmp(line, "GATEWAY")) continue;
         goto bad;
 #undef TEXT
 #undef NUM
@@ -133,10 +135,16 @@ int settings_load(const char *path, struct settings *s)
     fclose(f);
     if (s->vmid < 100 || s->vmid > 999999 || !s->limit || s->limit > IDISP_MAX_EVENTS ||
         !s->window || !s->delay || s->delay > s->delay_max || !s->stable ||
-        !s->close_timeout || !s->start_timeout || !*s->state || !*s->logs ||
+        !s->close_timeout || !s->start_timeout || !s->history_keep || s->history_keep > 99 ||
         s->window > 86400 || s->delay_max > 86400 || s->stable > 86400 ||
         s->close_timeout > 3600 || s->start_timeout > 3600) return -1;
-    if (!*s->socket) snprintf(s->socket, sizeof(s->socket), "/run/qemu-server/%u.idisp-qmp", s->vmid);
+    const char *home = "/opt/pve-idisp-guard";
+#ifdef IDISP_TESTING
+    if (getenv("IDISP_TEST_HOME")) home = getenv("IDISP_TEST_HOME");
+#endif
+    if (snprintf(s->state, sizeof(s->state), "%s/vm/%u/runtime", home, s->vmid) >= (int)sizeof(s->state) ||
+        snprintf(s->snapshots, sizeof(s->snapshots), "%s/vm/%u/snapshots", home, s->vmid) >= (int)sizeof(s->snapshots)) return -1;
+    if (!*s->socket && snprintf(s->socket, sizeof(s->socket), "%s/idisp-qmp", s->state) >= (int)sizeof(s->socket)) return -1;
     if (!*s->pidfile) snprintf(s->pidfile, sizeof(s->pidfile), "/run/qemu-server/%u.pid", s->vmid);
     if (lstat(s->runtime, &st) || !S_ISREG(st.st_mode) || st.st_uid || (st.st_mode & 022) ||
         !(st.st_mode & 0111)) return -1;
@@ -236,6 +244,24 @@ int run_program(char *const argv[], const char *log, unsigned timeout)
     }
 }
 
+/* The controller lock serializes both log writers. Rotate on the next
+ * open, so an active CLI always finishes writing to the file it opened. */
+static void rotate_log(const struct settings *s, const char *name, const char *path)
+{
+    struct stat st;
+    char from[8192], to[8192];
+    if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size < 4 * 1024 * 1024) return;
+    for (unsigned i = s->history_keep; i; i--) {
+        snprintf(to, sizeof(to), "%s/%s.%u", s->snapshots, name, i);
+        if (i == 1) {
+            if (rename(path, to)) perror("rotate log");
+        } else {
+            snprintf(from, sizeof(from), "%s/%s.%u", s->snapshots, name, i-1);
+            if (rename(from, to) && errno != ENOENT) { perror("rotate log"); return; }
+        }
+    }
+}
+
 void event_log(const struct settings *s, const char *event, const char *message)
 {
     json_object *obj = json_object_new_object();
@@ -248,7 +274,8 @@ void event_log(const struct settings *s, const char *event, const char *message)
     json_object_object_add(obj, "message", json_object_new_string(message));
     const char *text = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
     fprintf(stdout, "%s\n", text); fflush(stdout);
-    snprintf(path, sizeof(path), "%s/events.jsonl", s->logs);
+    snprintf(path, sizeof(path), "%s/events.jsonl", s->state);
+    rotate_log(s, "events.jsonl", path);
     fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd >= 0) { dprintf(fd, "%s\n", text); fsync(fd); close(fd); }
     json_object_put(obj);
@@ -259,6 +286,8 @@ int runtime_call(const struct settings *s, const char *action, const char *arg, 
     char *argv[] = {(char *)s->runtime, "--config", (char *)s->config,
                     (char *)action, (char *)arg, NULL};
     if (!arg) argv[4] = NULL;
+    if (log && !strcmp(strrchr(log, '/') ? strrchr(log, '/')+1 : log, "control.log"))
+        rotate_log(s, "control.log", log);
     return run_program(argv, log, s->start_timeout + 30);
 }
 

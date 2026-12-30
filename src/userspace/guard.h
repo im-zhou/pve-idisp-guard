@@ -8,8 +8,8 @@
 #define IDISP_MAX_EVENTS 128
 struct identity { pid_t pid; unsigned long long start; };
 struct settings {
-    unsigned vmid, limit, window, delay, delay_max, stable, close_timeout, start_timeout;
-    char config[4096], state[4096], logs[4096], runtime[4096], socket[108], pidfile[4096];
+    unsigned vmid, history_keep, limit, window, delay, delay_max, stable, close_timeout, start_timeout;
+    char config[4096], state[4096], snapshots[4096], runtime[4096], socket[108], pidfile[4096];
 };
 struct policy {
     bool locked;

@@ -9,6 +9,5 @@ version=$(cat VERSION)
 bash scripts/check-public.sh
 mkdir -p dist
 git archive --format=tar --prefix="pve-idisp-guard-$version/" HEAD | gzip -n > "dist/pve-idisp-guard-$version.tar.gz"
-git bundle create "dist/pve-idisp-guard-$version.bundle" --all
-(cd dist && sha256sum "pve-idisp-guard-$version.tar.gz" "pve-idisp-guard-$version.bundle" > SHA256SUMS)
-printf 'Source archives written to %s/dist\n' "$root"
+(cd dist && sha256sum "pve-idisp-guard-$version.tar.gz" > SHA256SUMS)
+printf 'Source archive and checksum written to %s/dist\n' "$root"

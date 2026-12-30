@@ -28,7 +28,7 @@ static void expect(const struct settings *s, const char *value)
 
 int main(void)
 {
-    char dir[] = "/var/tmp/idisp-task-test.XXXXXXXX";
+    char dir[] = "build/idisp-task-test.XXXXXXXX";
     char active[256], index[256], rotated[256];
     struct settings s = {.vmid = 9001};
     assert(mkdtemp(dir)); assert(!setenv("IDISP_TEST_TASK_DIR", dir, 1));

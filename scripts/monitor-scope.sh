@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Finite validation helper. Stop by creating OUTPUT/watch.stop.
 set -euo pipefail
-LIB=${IDISP_LIBEXEC:-/usr/libexec/pve-idisp-guard}
+LIB=${IDISP_LIBEXEC:-/opt/pve-idisp-guard/bin}
 source "$LIB/idisp-functions.sh"
 require_root
-[[ $# == 2 ]] || exit 2
-load_config "$1"; output=$2
-mkdir -m 700 -p "$output"
+[[ $# == 1 ]] || exit 2
+load_config "$1"
+output=$(mktemp -d "$TMP_DIR/monitor.XXXXXXXX")
+trap 'archive_record monitor "$output"' EXIT
+echo "Monitoring. Stop with: touch $output/watch.stop"
 scope_capture "$output/scope"
 while [[ ! -e $output/watch.stop ]]; do
     scope_rc=0 ping_rc=0

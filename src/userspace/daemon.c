@@ -10,6 +10,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 static volatile sig_atomic_t stopping;
 static void stop_handler(int signal_number) { (void)signal_number; stopping = 1; }
@@ -49,8 +50,10 @@ static int recover(const struct settings *s, struct policy *p, const char *state
     char dir[8192], log[8192], record[8192], current_token[512];
     unsigned delay = policy_delay(p, s);
     uint64_t begin = boot_seconds(), ready_at = begin + delay;
-    snprintf(dir, sizeof(dir), "%s/attempt-%llu-%ld", s->logs, (unsigned long long)begin, (long)getpid());
-    if (mkdir(dir, 0700)) return latch(s, p, state_path, "cannot-create-attempt-log");
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts)) return latch(s, p, state_path, "read-clock-failed");
+    snprintf(dir, sizeof(dir), "%s/attempt/%010lld%09ld-idXXXXXX", s->snapshots, (long long)ts.tv_sec, ts.tv_nsec);
+    if (!mkdtemp(dir)) return latch(s, p, state_path, "cannot-create-attempt-log");
     if (snprintf(log, sizeof(log), "%s/runtime.log", dir) >= (int)sizeof(log) ||
         snprintf(record, sizeof(record), "%s/trigger.json", dir) >= (int)sizeof(record) ||
         atomic_json(record, event)) return latch(s, p, state_path, "cannot-save-trigger");
@@ -134,12 +137,14 @@ int main(int argc, char **argv)
     }
     if (reset_budget && !unlock) return 2;
     umask(077);
-    if (secure_dir(s.state) || secure_dir(s.logs) || read_text("/proc/sys/kernel/random/boot_id", boot, sizeof(boot))) return 2;
+    if (secure_dir(s.state) || secure_dir(s.snapshots) || read_text("/proc/sys/kernel/random/boot_id", boot, sizeof(boot))) return 2;
     snprintf(state_path, sizeof(state_path), "%s/recovery-state.json", s.state);
     snprintf(lock_path, sizeof(lock_path), "%s/recoverd.lock", s.state);
-    snprintf(log, sizeof(log), "%s/control.log", s.logs);
+    snprintf(log, sizeof(log), "%s/control.log", s.state);
     int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) { fprintf(stderr, "controller already running\n"); return 2; }
+    if (runtime_call(&s, "expire-attempts", NULL, log))
+        event_log(&s, "history-cleanup-failed", "attempt");
     int loaded = policy_load(state_path, &p);
     if (loaded < 0) { event_log(&s, "state-invalid", "operator repair required; state retained"); return 2; }
     if (loaded > 0) { snprintf(p.boot, sizeof(p.boot), "%s", boot); strcpy(p.phase, "idle"); }
@@ -204,6 +209,8 @@ int main(int argc, char **argv)
                 qmp_close(&q); watched.pid = 0; ignored = old;
                 int recovered = recover(&s, &p, state_path, old, token, event);
                 json_object_put(event);
+                if (runtime_call(&s, "expire-attempts", NULL, log))
+                    event_log(&s, "history-cleanup-failed", "attempt");
                 if (recovered < 0) break;
                 continue;
             }
@@ -228,7 +235,7 @@ int main(int argc, char **argv)
         }
     }
     /* Keep the safe shutdown action across a service restart. Explicit
-     * idisp-ctl disable/rollback restores reset through a short QMP session. */
+     * idisp-ctl disable restores reset through a short QMP session. */
     if (q.fd >= 0 && watched.pid) event_log(&s, "policy-retained", "reboot=shutdown; explicit disable restores reset");
     qmp_close(&q);
     event_log(&s, "exited", "no-VM-stop-or-start-issued-on-service-exit");

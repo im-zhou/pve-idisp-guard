@@ -7,7 +7,7 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
-ExecStart=/usr/libexec/pve-idisp-guard/idisp-daemon --config /etc/pve-idisp-guard/%i.conf
+ExecStart=/opt/pve-idisp-guard/bin/idisp-daemon --config /opt/pve-idisp-guard/config/%i.conf
 Restart=on-failure
 RestartSec=10
 KillMode=process

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
-dir=$(mktemp -d /var/tmp/idisp-runtime-test.XXXXXXXX)
+dir=$(mktemp -d "$PWD/build"/idisp-runtime-test.XXXXXXXX)
 for base in 0x00002000 0x00022000 0x001c0000 0x001d0000 0x001c8000; do printf '\tMMIO base:  %s\nIdle? yes\n' "$base"; done > "$dir/engines"
 run_engines() {
     IDISP_TEST_REPORT=$1 bash -c '
@@ -37,7 +37,7 @@ touch "$dir/current" "$dir/expected-vm.conf" "$dir/reboot"
 run_reboot_check() {
     bash -ec '
         source runtime/idisp-functions.sh
-        STATE_DIR=$1 VM_CONFIG=$1/current
+        STATE_DIR=$1 VM_CONFIG=$1/current BOOT_STATE=$1/boot
         DRIVER=test MODULE=idisp_test_fixture GPU_BDF=gpu HDA_BDF=hda
         require_root() { :; }; load_config() { :; }
         pve_reboot_pending() { [[ -e $STATE_DIR/reboot ]]; }
@@ -69,3 +69,8 @@ unlink "$dir/reboot"
 run_reboot_check guard
 run_reboot_check live
 echo "Runtime regression checks passed; evidence: $dir"
+
+mkdir -m 700 "$dir/boot"
+touch "$dir/boot/update-incomplete"
+if run_reboot_check guard > "$dir/blocked" 2>&1; then exit 1; fi
+grep -q 'update incomplete' "$dir/blocked"

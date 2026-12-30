@@ -3,7 +3,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 source runtime/idisp-functions.sh
-STATE_DIR=$(mktemp -d)
+STATE_DIR=$(mktemp -d "$PWD/build/vm-config.XXXXXXXX")
 trap 'rm -rf -- "$STATE_DIR"' EXIT
 VMID=9001
 VM_CONFIG=$STATE_DIR/current
@@ -161,6 +161,9 @@ cp "$old" "$STATE_DIR/original"
 run_review() {
     bash -ec 'source runtime/idisp-functions.sh
         STATE_DIR=$1 VM_CONFIG=$1/current VMID=9001
+        IDISP_HOME=$STATE_DIR TMP_DIR=$STATE_DIR/tmp SNAP_DIR=$STATE_DIR/snapshots HISTORY_KEEP=3
+        mkdir -p -m 700 "$TMP_DIR" "$SNAP_DIR"
+        stat() { if [[ $1 == -c && $2 == %u ]]; then echo 0; else command stat "$@"; fi; }
         mode=$2; stopped() { case $mode in running) return 1 ;; race) echo "#changed" >> "$VM_CONFIG" ;; esac; }
         re_enroll' _ "$STATE_DIR" "$1"
 }
@@ -170,5 +173,5 @@ if run_review race <<<yes >/dev/null 2>&1; then exit 1; fi
 cmp "$old" "$STATE_DIR/original"
 run_review idle <<<yes >/dev/null
 cmp "$old" "$VM_CONFIG"
-cmp "$old".bak.* "$STATE_DIR/original"
+cmp "$STATE_DIR"/snapshots/baseline/*/expected-vm.conf "$STATE_DIR/original"
 echo 'VM configuration checks passed'

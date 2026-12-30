@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Bash completion for the public management commands.
+_idisp_ctl() {
+    local cur=${COMP_WORDS[COMP_CWORD]} action=${COMP_WORDS[1]}
+    local actions='status check prepare activate re-enroll enable disable inhibit unlock dkms-install dkms-status dkms-remove driver-update'
+    local config_dir=/opt/pve-idisp-guard/config file id options
+    COMPREPLY=()
+    if (( COMP_CWORD == 1 )); then
+        options="$actions help"
+        [[ $cur != -* ]] || options='-h --help'
+        mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
+    elif [[ $action == help && $COMP_CWORD == 2 ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "$actions" -- "$cur")
+    elif [[ " $actions " != *" $action "* ]]; then
+        return 0
+    elif (( COMP_CWORD == 2 )); then
+        if [[ $cur == -* ]]; then
+            mapfile -t COMPREPLY < <(compgen -W '-h --help' -- "$cur")
+        elif [[ $cur =~ ^[0-9]*$ ]]; then
+            # Read names only. Never source a VM configuration or run a control command.
+            for file in "$config_dir"/"$cur"*.conf; do
+                [[ -f $file && ! -L $file ]] || continue
+                id=${file##*/}
+                [[ $id =~ ^[1-9][0-9]{2,5}\.conf$ ]] || continue
+                COMPREPLY+=("${id%.conf}")
+            done
+        else
+            compopt -o filenames
+            mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+        fi
+    elif (( COMP_CWORD == 3 )); then
+        case $action in
+            activate) options=--replace-hook ;;
+            unlock) options=--reset-budget ;;
+            driver-update) options=--check ;;
+            dkms-install)
+                compopt -o filenames
+                mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+                return 0 ;;
+            *) return 0 ;;
+        esac
+        mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
+    fi
+}
+complete -F _idisp_ctl idisp-ctl

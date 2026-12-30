@@ -22,7 +22,6 @@ insmod() {
     value=$(cat "$MODULE_FILE")
     echo "load $value" >> "$base/actions"
     [[ $value != 'candidate B' || ! ${REFUSE_LOAD:-} ]] || fail 'load failed'
-    [[ $value != 'candidate A' || ! ${REFUSE_RESTORE:-} ]] || fail 'restore failed'
     mkdir -p "$sys/holders" "$sys/parameters"
     modinfo -F srcversion "$MODULE_FILE" > "$sys/srcversion"
     echo 0 > "$sys/refcnt"

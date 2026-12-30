@@ -35,7 +35,7 @@ int main(void)
     policy_prune(&p,700,600); CHECK(p.count==2);
     policy_prune(&p,702,600); CHECK(p.count==0);
     p.locked=true; CHECK(policy_reserve(&p,&s,703)<0); CHECK(!p.count);
-    char dir[]="/var/tmp/idisp-policy-test-XXXXXX"; CHECK(mkdtemp(dir)!=NULL);
+    char dir[]="build/idisp-policy-test-XXXXXX"; CHECK(mkdtemp(dir)!=NULL);
     char path[256]; snprintf(path,sizeof(path),"%s/state.json",dir);
     strcpy(p.phase,"locked"); strcpy(p.reason,"health-failed"); strcpy(p.boot,"test-boot");
     p.streak=3; p.count=2; p.attempts[0]=100; p.attempts[1]=200;
