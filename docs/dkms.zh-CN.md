@@ -1,84 +1,100 @@
 # DKMS 自动构建
 
-DKMS 在安装内核或匹配 headers 时调用构建流程，将成功的模块安装到对应内核的模块目录。本项目支持 DKMS 登记、状态查询和移除，入口仍为 `idisp-ctl`。
+从 `0.4.0-rc6` 起，DKMS 和 `make modules` 都使用目标内核的 headers 构建，不再按内核版本跳过。目标架构仍为 x86_64。编译器默认使用 `gcc-14`。构建会检测目标头文件中 DMA-BUF 通知接口的名称，并核对产物的 vermagic 与未解析符号。
 
-## 自动化范围
-
-| 操作 | 本项目行为 |
+| 场景 | 行为 |
 | --- | --- |
-| 安装 PVE `7.0.x-N-pve` 内核及其 headers | DKMS 自动尝试编译、签名和安装模块 |
-| 安装其他内核系列或架构 | DKMS 跳过，不执行不适用的构建 |
-| 只升级 GCC、json-c、QEMU 等用户态包 | 不保证触发 DKMS；DKMS 不是通用软件升级或源码更新服务 |
-| 当前 VM 正在运行 | 不停止 VM，不卸载私有模块，不修改设备归属 |
-| DKMS 生成新模块 | 不覆盖已批准的运行对象。启用 `auto` 后，从当前内核的批准记录自动读取版本及哈希，无需手抄 |
-| 启动未经验证的新内核 | 原有 hook 仍拒绝受保护启动，不能用“编译成功”绕过检查 |
+| PVE 内核安装钩子运行，匹配的 headers 已就绪 | DKMS 尝试编译、签名和安装已登记的项目版本 |
+| 编译、vermagic 或私有 VFIO 符号检查失败 | 返回非零，终止这次模块构建，输出失败阶段和日志位置 |
+| 系统钩子找不到 headers | 可能跳过构建且返回成功，必须检查新内核的安装状态 |
+| 只升级 GCC、QEMU 或其他用户态依赖 | 不保证触发 DKMS，已登记的源码也不会自动更新 |
+| 正在运行的 VM | 项目不会热替换当前驱动、解绑设备或重启 VM |
+| 切换到新 PVE 内核，配置已启用 `auto` | 优先使用批准对象。没有该内核登记目录时，允许自动选用通过校验的 DKMS 安装产物 |
 
-`7.0.x` 是构建尝试范围，**实机验证范围仍为 `7.0.14-32-pve`**。私有 VFIO core、DRM/HDA 接口、复位和原生驱动接回行为都可能随内核变化。编译成功只提供一个候选模块，不等于具备新内核的运行支持。其他系列需要先移植源码，再调整构建范围并验证。
-
-DKMS 管理的文件与运行文件分开保存。运行期通过 `insmod` 加载固定副本或当前内核的已批准对象，继续核对完整内核版本、vermagic 和 SHA256。包更新不会在 VM 运行中自动切换到 DKMS 产物。[自动选择和批准记录](kernel-selection.zh-CN.md) 可省去后续手动填写版本和哈希。
+实机硬件验证范围见[验证记录](validation.md)。每个新内核仍需在维护窗口检查原生采样、直通、正常关机、Windows 重启和冷恢复。请保留上一个可用内核、对应 headers 和项目的批准对象。
 
 ## 安装与登记
 
-先完成 README 的基础安装和目标 VM 登记。以 root 安装 DKMS 及当前系列的 headers 跟踪元包：
+先完成 [基础安装和目标 VM 登记](first-install.zh-CN.md)。以 root 在项目根目录操作，示例 VM ID 为 200。默认系列可安装以下包。
 
 ```sh
-apt update && apt install -y --no-install-recommends dkms proxmox-headers-7.0
+apt install --no-install-recommends dkms "proxmox-headers-$(uname -r)" proxmox-default-headers
 ```
 
-基础构建环境仍按 [README 的一条 apt 命令](../README.zh-CN.md#构建与安装) 安装。`proxmox-headers-7.0` 用于跟随该系列的新 headers；仅安装某个固定版本的 headers 不会自动跟随后续版本。软件源须提供对应包，执行前审阅 apt 的安装计划。
-
-在仓库根目录执行，替换配置中的 VM ID：
+完整版本包供当前内核构建，元包负责跟踪后续版本。使用特定系列时，检查对应元包，例如 `proxmox-headers-7.0` 或 `proxmox-headers-7.3`。默认元包不一定覆盖另行选用的内核系列。检查软件源和拟安装版本后再继续。
 
 ```sh
-idisp-ctl dkms-install /etc/pve-idisp-guard/200.conf "$PWD"
-idisp-ctl dkms-status /etc/pve-idisp-guard/200.conf
+conf=/etc/pve-idisp-guard/200.conf
+idisp-ctl dkms-install "$conf" "$PWD"
+idisp-ctl dkms-status "$conf"
 ```
 
-登记命令将必要源码复制到 `/usr/src/pve-idisp-guard-<VERSION>`，然后为配置中的内核执行 DKMS add/build/install。记录保存在目标状态目录的 `install/dkms-<VERSION>-*/` 下。若同版本源码目录已存在，命令拒绝覆盖；先检查 DKMS 状态和日志。
+登记会将必要源码复制到 `/usr/src/pve-idisp-guard-<VERSION>` 并依次执行 `dkms add`、`build`、`install`。日志、配置副本和状态保存在 `<STATE_DIR>/install/dkms-<VERSION>-*/`。同版本源码目录已存在时拒绝覆盖。固定模式需要匹配当前运行内核。已有 `auto` 配置可在当前内核尚无可用模块时登记新版。
 
-本项目没有安装会自动加载模块的钩子，也不会修改 DKMS 全局配置。管理员若自行启用了 DKMS 的全局 `modprobe_on_install` 或自定义 post-transaction 操作，应另行核对其行为。当前登记不更改已运行的控制器或 QEMU 的动作策略。
+## 升级已有部署
 
-## 查看结果
+先确认没有正在执行的恢复、启动或停止任务。保留当前程序、配置、基准、批准记录和旧 DKMS 源码。使用干净的新版本检出目录。下面以已启用守护服务的 VM 102 为例，其他部署替换 VM ID。服务重启期间请避免客体重启。
 
 ```sh
-dkms status -m pve-idisp-guard
-modinfo -k "$(uname -r)" -n pve_idisp_live
-modinfo -k "$(uname -r)" -F vermagic pve_idisp_live
-idisp-ctl dkms-status /etc/pve-idisp-guard/200.conf
+set -e
+conf=/etc/pve-idisp-guard/102.conf
+unit=pve-idisp-recover@102.service
+make check CC=gcc-14
+make check-integration CC=gcc-14
+idisp-ctl status "$conf"
 ```
 
-DKMS 安装通常显示为：
+确认上述检查正常，再安装新版。可在安装用户态文件前从新检出目录执行登记，这样构建失败会先中止，当前服务继续工作。
 
-```text
-pve-idisp-guard/<VERSION>, <KERNEL>, x86_64: installed
+```sh
+set -e
+bash runtime/idisp-functions.sh admin dkms-install "$conf" "$PWD"
+systemctl stop "$unit"
+make install CC=gcc-14
+systemctl daemon-reload
+systemctl start "$unit"
+idisp-ctl dkms-status "$conf"
+idisp-ctl kernel-status "$conf"
+idisp-ctl status "$conf"
 ```
 
-构建日志位于 `/var/lib/dkms/pve-idisp-guard/<VERSION>/<KERNEL>/x86_64/log/make.log`。Debian/PVE 的安装文件通常位于 `/lib/modules/<KERNEL>/updates/dkms/pve_idisp_live.ko`，也可能按内核配置压缩；以 `modinfo -k <KERNEL> -n pve_idisp_live` 的结果为准。
+若安装文件时失败，恢复已备份的用户态文件和服务模板，重新加载 systemd 并启动服务。运行中的 VM 应回到 `locked=false`、`phase=watch`，并在日志出现新的 `armed` 事件。已有锁定不会自动清除。升级不需要重复执行 `prepare`、`activate` 或修改 VM 基准。已启用 `auto` 时也无需重复执行 `kernel-auto`。
 
-`dkms-status` 会同时列出 DKMS 安装位置与每 VM 已登记的副本和哈希。两者不同是正常情况：DKMS 可能签名、压缩或使用不同构建目录；运行副本不会因此被自动替换。
+从 rc4 升级后，同一内核可能同时显示 rc4 为 `built`、rc6 为 `installed`。检查活动安装版本即可。当前内核仍可使用原批准对象。没有验证其他内核的可用性之前请保留旧版本，详见[模块选择顺序](kernel-selection.zh-CN.md)。
 
-## 升级和启用候选模块
+## APT 升级后、切换内核前
 
-内核或 headers 包安装时，系统 DKMS 钩子自动处理已登记的源码版本。源码本身不会从 GitHub 自动更新；项目发布新源码后，需要重新登记对应版本。只更新工具链也不保证重建已安装模块，必要时在维护环境显式执行 `dkms build`/`install`，不对运行中的设备做热替换。
+`apt update` 只刷新索引。完成内核包升级后，按**新安装的完整内核版本**检查，不能只看当前的 `uname -r`。以下版本仅为示例。
 
-新内核投入使用前，需检查构建日志和私有 VFIO 符号、审阅接口差异，并在维护环境验证原生采样、启动、强停、正常 Windows 重启及冷恢复。匹配 headers 和编译成功不能替代这些检查。不要直接修改版本检查来宣称兼容。
+```sh
+target=7.0.14-37-pve
+test -f "/lib/modules/$target/build/Makefile"
+dkms status -m pve-idisp-guard -k "$target"
+modinfo -k "$target" -n pve_idisp_live
+modinfo -k "$target" -F vermagic pve_idisp_live
+dpkg --audit
+```
 
-更换本机运行副本要在目标 VM 完整停止后操作：保存模块、配置、原生 seed、登记记录和日志，确认五个原生引擎及两个 codec 健康；停止目标控制器，核对私有模块无引用、无绑定设备后才卸载该实例。选择经验证且匹配当前内核的 DKMS 产物，核对签名和 SHA256，更新副本及配置，再验收。此流程不属于 DKMS 自动安装的一部分，也不能卸载其他 VM 使用的共享 VFIO 模块。
+确认预期版本显示 `installed` 且没有差异警告，vermagic 的第一个字段等于目标内核版本，dpkg 没有未完成配置的包。若缺少 headers，安装准确匹配的 `proxmox-headers-$target` 后执行 `dkms autoinstall -k "$target"`，再重复检查。单独安装 headers 时不能假定所有发行版都会重跑钩子。
 
-当前已部署机器保持已验证副本继续运行。内核切换和 PVE 重启仍需要独立维护窗口；DKMS 不会消除宿主重启对网络虚拟机的中断。
+切换内核后，以 `idisp-ctl kernel-status "$conf"` 查看实际选择。首次受保护启动前可能显示 `dkms-installed`，此后通常显示 `dkms-boot`。运行副本与安装文件的哈希可能因压缩或原有批准记录不同而有差异。
 
 ## 失败、签名与移除
 
-范围内的编译失败会在 DKMS/apt 日志中报告，并可能使对应内核包保留未完成配置状态。先处理源码或构建依赖，不把失败伪装成成功。范围外的内核由 `BUILD_EXCLUSIVE_KERNEL` 跳过。
+DKMS 返回构建错误时，PVE 内核安装钩子可以使对应包配置失败。APT 可能在处理其他已排队的包后返回错误，已安装的包不会自动回滚。请保留当前运行内核，先查看以下日志。
 
-DKMS 按系统配置对模块签名。Secure Boot 开启时，还需要将对应签名密钥加入信任链；生成签名不等于固件或内核已信任该密钥。登记命令不会关闭 Secure Boot、导入 MOK 或改变启动设置。
+- 登记失败看 `<STATE_DIR>/install/dkms-<VERSION>-*/dkms.log`。
+- 编译失败看 `/var/lib/dkms/pve-idisp-guard/<VERSION>/build/make.log`。
+- 已完成的构建看 `/var/lib/dkms/pve-idisp-guard/<VERSION>/<KERNEL>/x86_64/log/make.log`。
 
-移除指定 DKMS 版本：
+若源码已经登记且仅缺构建依赖，补齐后可运行 `dkms build -m pve-idisp-guard -v "$version" -k "$target"`，成功后再执行相同参数的 `dkms install`。将 `version` 设为实际登记版本。若需移植驱动，使用新版本重新登记。确认模块安装正常后再处理尚未配置完成的软件包。
+
+DKMS 按系统配置签名。Secure Boot 或强制签名环境需要内核信任对应密钥。项目不会导入 MOK、修改启动设置或 DKMS 全局配置。自定义 `modprobe_on_install` 或事务钩子需单独核对。
+
+移除前确认没有其他内核依赖该版本。以下命令按指定版本移除全部 DKMS 安装记录和产物，保留源码目录、每 VM 的独立副本、配置、恢复预算和日志。
 
 ```sh
-idisp-ctl dkms-remove /etc/pve-idisp-guard/200.conf <VERSION>
+idisp-ctl dkms-remove "$conf" "$version"
 ```
 
-该命令移除 DKMS 管理的安装记录和内核目录中的产物，保留源码目录、每 VM 运行副本、配置、预算和日志。它不执行项目的设备解绑、模块卸载或 VM 重启。禁用 DKMS 后，该版本不再参与后续自动构建；需要恢复时，从保留的源码重新登记。完整撤销目标 VM 保护仍使用项目的标准回滚流程。
-
-参考：[Debian DKMS 手册](https://manpages.debian.org/trixie/dkms/dkms.8.en.html)、[Linux 内核接口说明](https://docs.kernel.org/process/stable-api-nonsense.html)。
+参阅 [Debian DKMS 手册](https://manpages.debian.org/trixie/dkms/dkms.8.en.html) 和 [Linux 内核接口说明](https://docs.kernel.org/process/stable-api-nonsense.html)。

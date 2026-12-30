@@ -1,5 +1,21 @@
 # Validation
 
+## Release candidate 0.4.0-rc6, 2026-12-30
+
+The kernel and DKMS checks below used private mount namespaces, separate module trees and temporary signing keys. The host stayed on `7.0.14-32-pve`. No new kernel was booted and no test module was loaded into the live kernel.
+
+| Check | Result |
+| --- | --- |
+| Upgrade from rc4 | On a copy of the existing DKMS tree, rc6 built, signed and installed for `7.0.14-32-pve`. The original approved object and configuration matched their pre-upgrade checksums |
+| New PVE releases | The PVE DKMS post-install hook chose rc6 with both versions registered. It built, signed and installed the module for `7.0.14-37-pve` and `7.3.11-1-pve` using matching kernel packages and headers |
+| Automatic selection | With the running release simulated, both real installations passed the DKMS status, file, hash and interface checks and produced a boot-specific copy. No operator approval was generated |
+| Failure propagation | On `6.17.13-21-pve` headers, `vfio_device_ops.get_region_info_caps` is unavailable. DKMS build returned 10, the kernel hook returned 1, and no module was installed |
+| Controller and configuration | Isolated tests cover PVE reboot handoff, guest recovery, cancellation races, live fault locking, active and pending PVE field comparisons, and rejection of protected device changes |
+
+The newer kernels still need hardware testing. The previous version's build whitelist and approval-only selection below describe historical results.
+
+## Original hardware validation
+
 Recorded on 2026-12-12. Target profile: i5-12600H / Alder Lake-P, GPU `8086:46a6`, HDA `8086:51c8`, pipe A / DDI A DP-SST through DP to HDMI. Kernel `7.0.14-32-pve`, PVE 9.3.1, QEMU package 11.1.3-4 and qemu-server 9.2.24.
 
 ## Software checks
@@ -29,7 +45,7 @@ The installed components are `idisp-ctl`, `idisp-daemon`, `idisp-functions.sh` a
 
 DKMS builds the same kernel source into a separately signed artifact. The target VM continues using the enrolled hardware-tested private copy; the DKMS artifact was not hot-loaded or adopted for this validation. No new kernel was booted. The automatic-build range is broader than the hardware-validated range and must not be read as proof of compatibility with every PVE `7.0.x` kernel.
 
-Cross-kernel automatic selection was checked with isolated registry fixtures, not by booting another kernel. Live enrollment used the existing tested kernel and module only. The default policy requires an operator-approved artifact after hardware validation; unvalidated trial startup is not enabled.
+Cross-kernel automatic selection was checked with isolated registry fixtures. Live enrollment used the existing tested kernel and module only. At that time, an operator-approved artifact was required. See the [current selection rules](kernel-selection.zh-CN.md) for rc6 and later.
 
 | Check | Result |
 | --- | --- |

@@ -24,6 +24,7 @@ uname() { if [[ $1 == -r ]]; then echo "${IDISP_TEST_KERNEL:-7.0.14-32-pve}"; el
 stat() { if [[ $1 == -c && $2 == %u ]]; then echo "${IDISP_TEST_OWNER:-0}"; else command stat "$@"; fi; }
 require_root() { :; }
 profile_ok() { :; }
+dkms_roots() { DKMS_ROOT=$IDISP_TEST_REGISTRY/dkms MODULES_ROOT=$IDISP_TEST_REGISTRY/modules; }
 modinfo() {
     case $1 in
         -F) echo "${IDISP_TEST_VERMAGIC:-7.0.14-32-pve} SMP preempt mod_unload modversions " ;;

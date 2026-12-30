@@ -113,11 +113,11 @@ install -m 0600 examples/adlp.conf /etc/pve-idisp-guard/200.conf
 
 Edit the configuration: set the VM ID and matching paths, select the validated kernel, and set `MODULE_SHA256` to the SHA256 of the chosen `pve_idisp_live.ko`. `hostpci0` must be the GPU and `hostpci1` the HDA controller.
 
-After hardware validation, `idisp-ctl kernel-auto CONFIG` imports the enrolled artifact and sets both fields to `auto`. The hook selects the exact running kernel's approved record and checks its stored hash; it does not recalculate trust after a mismatch. A newly validated kernel/artifact can be enrolled once with `kernel-approve CONFIG VALIDATED_MODULE`. Subsequent boots select the matching object without editing the configuration. Unknown kernels and failed health checks remain refused. See [kernel selection and compatibility contributions](docs/kernel-selection.zh-CN.md).
+After hardware validation, `idisp-ctl kernel-auto CONFIG` imports the enrolled artifact and sets both fields to `auto`. **Starting with rc6, existing `auto` configurations also accept a verified DKMS installation for a running PVE kernel with no enrollment directory.** An explicit approval takes priority. A damaged record blocks startup. Keep a fixed release and hash to require that exact artifact. See [kernel selection](docs/kernel-selection.zh-CN.md).
 
 ```sh
 idisp-ctl check /etc/pve-idisp-guard/200.conf
-idisp-ctl prepare /etc/pve-idisp-guard/200.conf build/7.0.14-32-pve
+idisp-ctl prepare /etc/pve-idisp-guard/200.conf "build/$(uname -r)"
 idisp-ctl activate /etc/pve-idisp-guard/200.conf
 idisp-ctl enable /etc/pve-idisp-guard/200.conf
 qm start 200
@@ -125,31 +125,31 @@ qm start 200
 
 `prepare` requires native GPU/HDA/SMBus/SPI ownership, no kernel Oops, an idle native GPU and responsive codecs. It captures a read-only native audio seed. `activate` updates only the two PCI fields, hook and QEMU arguments through a PVE digest-checked update. Existing hooks require explicit integration or `--replace-hook`; do not discard unrelated hook responsibilities.
 
-The hook checks a fresh native seed on a new host boot before the first protected start. If the kernel or native display profile differs, it refuses the start. The service does not automatically start the VM on host boot.
+The hook checks the selected module and captures a fresh native seed before the first protected start on each host boot. PVE controls guest startup through `onboot` and `startup`.
 
 ## System update compatibility
 
-Userspace programs are installed through `make install`. Optional [DKMS integration](docs/dkms.zh-CN.md) attempts automatic module build, signing and installation for PVE `7.0.x` kernels when kernel/headers packages are installed; other series are skipped. The enrolled per-VM artifact, hash and exact runtime kernel gate remain separate and are not automatically replaced. Ordinary package upgrades do not port the driver or update project source.
+Userspace programs are installed through `make install`. Optional [DKMS integration](docs/dkms.zh-CN.md) attempts a build on x86_64 with matching headers for the target kernel, without a kernel version allowlist. Kbuild errors, a vermagic mismatch or unexpected shared VFIO PCI imports fail the build. Upgrading an existing deployment requires installing userspace and registering the new source version with `dkms-install`. Neither Git checkout nor apt upgrades refresh the registered source.
 
 After the base installation and VM enrollment, optional DKMS registration is:
 
 ```sh
-apt update && apt install -y --no-install-recommends dkms proxmox-headers-7.0
+apt install --no-install-recommends dkms "proxmox-headers-$(uname -r)" proxmox-default-headers
 idisp-ctl dkms-install /etc/pve-idisp-guard/200.conf "$PWD"
 idisp-ctl dkms-status /etc/pve-idisp-guard/200.conf
 ```
 
-DKMS build logs and status are described in the linked guide. Its `7.0.x` build range is not a hardware validation claim; the validated runtime kernel remains `7.0.14-32-pve`. New candidates require source review and a maintenance-window device/reboot test before adoption. DKMS does not hot-replace the running driver, restart VMs, update the enrolled kernel/hash, or remove the need for a host maintenance window. Secure Boot also requires trust in the signing key, which registration does not enroll.
+Use a matching series headers package for an opt-in kernel. System hooks can skip a build if headers are absent. Verify `dkms status -m pve-idisp-guard -k TARGET_RELEASE` reports the expected version as `installed` before booting it. See [validation results](docs/validation.md) for the difference between build coverage and hardware testing. The validated runtime kernel remains `7.0.14-32-pve`. Secure Boot also requires trust in the module signing key.
 
 | Update | Effect |
 | --- | --- |
 | `apt update` | Refreshes package indexes only |
-| Compiler, development packages, headers | Affect future builds. With DKMS enrolled, kernel/header installation triggers builds; a compiler-only update does not necessarily rebuild an installed module |
+| Compiler, development packages, headers | Kernel hooks can trigger DKMS builds when matching headers are present. Compiler-only updates may leave an installed module unchanged |
 | libc, json-c, Bash, jq, systemd | Compatible updates usually work; restarted services and later commands use the updated dependencies and need verification |
 | `pve-qemu-kvm`, `qemu-server`, PVE management | Can change QMP, hook, ownership or cleanup behavior; validate stop/start and automatic cold recovery with the new QEMU process |
 | Kernel, native i915/HDA drivers, GPU firmware | Installing a kernel normally leaves the running kernel in place. A different boot kernel or later native driver/firmware initialization needs validation |
 
-Runtime checks bind each artifact to its exact kernel release; module loading also depends on vermagic and symbol versions. Even a PVE package revision change can matter. Pinned mode checks the configured release. In `auto` mode, the running kernel's approved record selects its module without comparing against the previous boot's release. Missing approval or failed health checks still refuse startup. Do not bypass this by editing only `EXPECTED_KERNEL` or removing checks. Matching headers and rebuilding may require source porting and hardware validation because Linux has no stable internal module interface. [Kernel interface documentation](https://docs.kernel.org/process/stable-api-nonsense.html)
+In `auto` mode, the guard checks for an approved object, then a copy selected during this boot, then an active DKMS installation. The last option requires an exact release and architecture match, clean DKMS status, identical installed and archived bytes, compatible module parameters and matching vermagic. Pre-start retains a private copy for the boot so package updates cannot change a running VM's module. Device and health checks still apply. A new kernel may require porting and hardware validation because Linux has no stable internal module interface. [Kernel interface documentation](https://docs.kernel.org/process/stable-api-nonsense.html)
 
 Before updates, retain a backup of project files, enrollment records and logs, and keep the validated kernel and headers. Review apt's proposed changes. Package maintenance scripts can restart services, so the absence of a host reboot is not a zero-impact guarantee. A host reboot also interrupts any network VM on that host and needs its own maintenance window.
 

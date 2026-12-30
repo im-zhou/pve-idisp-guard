@@ -43,7 +43,7 @@ load_config() {
     AUX=(0000:00:1f.4 0000:00:1f.5)
     DEVICES=("$GPU_BDF" "$HDA_BDF" "${AUX[@]}")
     NATIVE=(i915 snd_hda_intel i801_smbus intel-spi)
-    MODULE=pve_idisp_live DRIVER=pve-idisp-live
+    MODULE=pve_idisp_live DRIVER=pve-idisp-live MODULE_ORIGIN=pinned
     MODULE_FILE=$STATE_DIR/modules/$MODULE.ko
     if [[ $EXPECTED_KERNEL == auto && ${2:-} != raw ]]; then kernel_resolve; fi
 }
@@ -52,22 +52,128 @@ root_file_ok() {
     local permissions; permissions=$(stat -c %a "$1")
     (( (8#$permissions & 8#022) == 0 )) || fail 'trusted file is writable by group/others'
 }
+dkms_roots() {
+    DKMS_ROOT=/var/lib/dkms/pve-idisp-guard
+    MODULES_ROOT=/lib/modules
+}
+trusted_tree() {
+    local dir=$1 base=$2 mode
+    while :; do
+        [[ -d $dir && ! -L $dir && $(stat -c %u "$dir") == 0 ]] || fail "untrusted directory $dir"
+        mode=$(stat -c %a "$dir")
+        (( (8#$mode & 8#022) == 0 )) || fail "writable directory $dir"
+        [[ $dir != "$base" ]] || break
+        [[ $dir == "$base/"* ]] || fail 'unexpected module directory'
+        dir=${dir%/*}
+    done
+}
+dkms_candidate() {
+    local running=$1 arch link active version installed file name built
+    arch=$(uname -m)
+    [[ $arch == x86_64 ]] || fail 'DKMS selection requires x86_64'
+    dkms_roots
+    # The active link identifies the version installed for this ABI. A built
+    # object alone or an unrelated module found by modinfo is insufficient.
+    link=$DKMS_ROOT/kernel-$running-$arch
+    [[ -L $link ]] || fail "no approved module or active pve-idisp-guard DKMS install for $running"
+    active=$(readlink -e "$link") || fail 'broken DKMS active link'
+    version=${active#"$DKMS_ROOT/"}; version=${version%%/*}
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ &&
+       $active == "$DKMS_ROOT/$version/$running/$arch" ]] || fail 'unexpected DKMS version or target kernel'
+    trusted_tree "$active/module" "$DKMS_ROOT"
+    installed=$(LC_ALL=C dkms status -m pve-idisp-guard -v "$version" -k "$running" -a "$arch") ||
+        fail "cannot read DKMS status for $running"
+    [[ $installed == "pve-idisp-guard/$version, $running, $arch: installed" ]] ||
+        fail "DKMS does not report a clean installation for $running"
+    file=$(modinfo -k "$running" -n "$MODULE") || fail "no installed $MODULE for $running"
+    # kmod may print either spelling on merged-/usr systems. Only accept
+    # the alias if both module trees resolve to the same directory.
+    if [[ $file == /usr/lib/modules/* && /usr/lib/modules -ef "$MODULES_ROOT" ]]; then
+        file=$MODULES_ROOT/${file#/usr/lib/modules/}
+    fi
+    name=${file##*/}
+    case $name in
+        "$MODULE.ko"|"$MODULE.ko.xz"|"$MODULE.ko.gz"|"$MODULE.ko.zst") ;;
+        *) fail 'unexpected DKMS module filename' ;;
+    esac
+    [[ $file == "$MODULES_ROOT/$running/updates/dkms/$name" ||
+       $file == "$MODULES_ROOT/$running/kernel/drivers/vfio/$name" ]] || fail 'unexpected DKMS install location'
+    trusted_tree "${file%/*}" "$MODULES_ROOT"
+    built=$active/module/$name
+    root_file_ok "$file"; root_file_ok "$built"
+    MODULE_SHA256=$(sha256sum "$built" | cut -d' ' -f1)
+    MODULE_FILE=$file EXPECTED_KERNEL=$running MODULE_ORIGIN=dkms-installed
+    artifact_ok
+    [[ $(modinfo -F name "$MODULE_FILE") == "$MODULE" ]] || fail 'DKMS module name differs'
+    local parameters required
+    parameters=$(modinfo -p "$MODULE_FILE")
+    for required in mode confirm pin_value freq_value faulted snapshot_render_path; do
+        grep -q "^$required:" <<< "$parameters" || fail "DKMS module missing parameter $required"
+    done
+}
 kernel_resolve() {
-    local running record hash
+    local running record directory hash
     running=$(uname -r)
     [[ $running =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$ ]] || fail 'unsupported kernel release format'
-    record=$STATE_DIR/kernels/$running/approved.json
-    root_file_ok "$record"
-    jq -e --arg kernel "$running" --arg profile "$PROFILE" '
-        .schema==1 and .kernel==$kernel and .profile==$profile and
-        .approval=="operator" and .module=="pve_idisp_live.ko" and
-        (.sha256|type=="string" and test("^[0-9a-f]{64}$"))' "$record" >/dev/null || fail 'kernel approval record invalid'
-    hash=$(jq -er .sha256 "$record")
-    MODULE_FILE=$STATE_DIR/kernels/$running/modules/$hash.ko
+    directory=$STATE_DIR/kernels/$running
+    record=$directory/approved.json
+    if [[ -e $directory || -L $directory ]]; then
+        # A damaged enrollment must never silently downgrade to auto-discovery.
+        trusted_tree "$directory/modules" "$STATE_DIR"
+        root_file_ok "$record"
+        jq -e --arg kernel "$running" --arg profile "$PROFILE" '
+            .schema==1 and .kernel==$kernel and .profile==$profile and
+            .approval=="operator" and .module=="pve_idisp_live.ko" and
+            (.sha256|type=="string" and test("^[0-9a-f]{64}$"))' "$record" >/dev/null || fail 'kernel approval record invalid'
+        hash=$(jq -er .sha256 "$record")
+        MODULE_FILE=$directory/modules/$hash.ko MODULE_ORIGIN=approved
+    elif [[ -e $BOOT_STATE/dkms || -L $BOOT_STATE/dkms ]]; then
+        # Keep using the exact bytes captured at pre-start for this boot.
+        # A package update must not change the live controller or post-stop.
+        trusted_tree "$BOOT_STATE/dkms" "$STATE_DIR"
+        record=$BOOT_STATE/dkms/selected.json
+        root_file_ok "$record"
+        hash=$(jq -er --arg kernel "$running" --arg profile "$PROFILE" --arg boot "$BOOT_ID" '
+            select(.kernel==$kernel and .profile==$profile and .boot==$boot) |
+            .sha256 | select(type=="string" and test("^[0-9a-f]{64}$"))' "$record") ||
+            fail 'invalid per-boot DKMS selection'
+        MODULE_FILE=$BOOT_STATE/dkms/$MODULE.ko MODULE_ORIGIN=dkms-boot
+    else
+        dkms_candidate "$running"
+        return
+    fi
+    [[ $hash =~ ^[0-9a-f]{64}$ ]] || fail 'invalid module digest'
     root_file_ok "$MODULE_FILE"
-    [[ $(sha256sum "$MODULE_FILE" | cut -d' ' -f1) == "$hash" ]] || fail 'approved module hash mismatch'
+    [[ $(sha256sum "$MODULE_FILE" | cut -d' ' -f1) == "$hash" ]] || fail "$MODULE_ORIGIN module hash mismatch"
     EXPECTED_KERNEL=$running MODULE_SHA256=$hash
 }
+# Called only by pre-start under the VM configuration lock. No operator
+# approval is written, and status queries never pin an untested artifact.
+cache_dkms_module() (
+    local work hash
+    mkdir -m 700 -p "$BOOT_STATE"
+    trusted_tree "$BOOT_STATE" "$STATE_DIR"
+    work=$(mktemp -d "$BOOT_STATE/.dkms.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    install -m 0600 "$MODULE_FILE" "$work/source"
+    [[ $(sha256sum "$work/source" | cut -d' ' -f1) == "$MODULE_SHA256" ]] || fail 'DKMS module changed during selection'
+    case $MODULE_FILE in
+        *.ko) mv "$work/source" "$work/$MODULE.ko" ;;
+        *.ko.xz) xz -dc < "$work/source" > "$work/$MODULE.ko" ;;
+        *.ko.gz) gzip -dc < "$work/source" > "$work/$MODULE.ko" ;;
+        *.ko.zst) zstd -dc < "$work/source" > "$work/$MODULE.ko" ;;
+        *) fail 'unsupported module compression' ;;
+    esac
+    rm -f -- "$work/source"
+    hash=$(sha256sum "$work/$MODULE.ko" | cut -d' ' -f1)
+    MODULE_FILE=$work/$MODULE.ko MODULE_SHA256=$hash
+    artifact_ok
+    jq -n --arg kernel "$EXPECTED_KERNEL" --arg profile "$PROFILE" --arg boot "$BOOT_ID" --arg hash "$hash" \
+        '{kernel:$kernel,profile:$profile,boot:$boot,sha256:$hash}' > "$work/selected.json"
+    mv -T "$work" "$BOOT_STATE/dkms"
+    trap - EXIT
+    printf 'idisp: selected DKMS module for %s, boot-local SHA256 %s\n' "$EXPECTED_KERNEL" "$hash"
+)
 kernel_record() {
     local input=$1 origin=$2 directory temporary backup
     directory=$STATE_DIR/kernels/$EXPECTED_KERNEL
@@ -446,7 +552,13 @@ load_module() {
 bind_device() { [[ $(owner "$1") == none ]] || fail 'device is already bound'; printf '%s\n' "$1" > "/sys/bus/pci/drivers/$2/bind"; [[ $(owner "$1") == "$2" ]]; }
 unbind_device() { local driver; driver=$(owner "$1"); [[ $driver == none ]] || printf '%s\n' "$1" > "/sys/bus/pci/drivers/$driver/unbind"; [[ $(owner "$1") == none ]]; }
 handoff() {
-    guard; prepare_boot; stopped; native_owners || fail 'native owners required'
+    guard
+    if [[ $MODULE_ORIGIN == dkms-installed ]]; then
+        stopped; native_owners || fail 'native owners required'
+        cache_dkms_module
+        kernel_resolve
+    fi
+    prepare_boot; stopped; native_owners || fail 'native owners required'
     native_idle > /dev/null; codec > /dev/null
     if [[ -d /sys/module/$MODULE ]]; then
         if [[ $(cat /sys/module/"$MODULE"/parameters/faulted) == Y ]]; then
@@ -501,12 +613,21 @@ auto_gate() {
     printf 'idisp: automatic start intent checked under PVE configuration lock\n'
 }
 
+dkms_step() {
+    local log=$1 rc
+    shift
+    if dkms "$@" >> "$log" 2>&1; then return 0; else rc=$?; fi
+    tail -n 20 "$log" >&2
+    printf 'idisp: dkms %s failed (exit %d). See %s\n' "$1" "$rc" "$log" >&2
+    return "$rc"
+}
+
 admin_main() {
     require_root
     [[ $# -ge 2 ]] || { echo 'usage: idisp-ctl ACTION CONFIG [ARG]' >&2; exit 2; }
     action=$1; arg=${3:-}
     case $action in
-        kernel-status|kernel-approve|dkms-status|status) load_config "$2" raw ;;
+        kernel-status|kernel-approve|dkms-install|dkms-remove|dkms-status|status) load_config "$2" raw ;;
         *) load_config "$2" ;;
     esac
     unit=pve-idisp-recover@$VMID.service
@@ -520,6 +641,10 @@ admin_main() {
             ;;
         kernel-auto)
             kernel_ok; profile_ok; artifact_ok
+            if [[ $MODULE_ORIGIN != pinned ]]; then
+                printf 'Automatic selection already enabled (%s). Approval records unchanged.\n' "$MODULE_ORIGIN"
+                return 0
+            fi
             if [[ ! -e $STATE_DIR/kernels/$EXPECTED_KERNEL ]]; then kernel_record "$MODULE_FILE" imported-enrolled-artifact; fi
             local enrolled_hash=$MODULE_SHA256
             kernel_resolve
@@ -534,6 +659,7 @@ admin_main() {
                 [[ ! -e $manifest ]] || jq -c '{kernel,profile,sha256,approval,origin}' "$manifest"
             done
             if [[ $EXPECTED_KERNEL == auto ]]; then kernel_resolve; fi
+            printf 'Selection source: %s\n' "$MODULE_ORIGIN"
             printf 'Selected kernel: %s\nSelected module: %s\nSelected hash: %s\n' "$EXPECTED_KERNEL" "$MODULE_FILE" "$MODULE_SHA256"
             ;;
         kernel-approve)
@@ -554,6 +680,17 @@ admin_main() {
             ;;
         dkms-install)
             command -v dkms >/dev/null || fail 'install the dkms package first'
+            # Registration must also work when it is needed to bootstrap
+            # auto mode on a new ABI with no installed module yet.
+            if [[ $EXPECTED_KERNEL == auto ]]; then
+                EXPECTED_KERNEL=$(uname -r)
+                if [[ -e $STATE_DIR/kernels/$EXPECTED_KERNEL || -L $STATE_DIR/kernels/$EXPECTED_KERNEL ||
+                      -e $BOOT_STATE/dkms || -L $BOOT_STATE/dkms ]]; then
+                    kernel_resolve
+                else
+                    MODULE_FILE=
+                fi
+            fi
             kernel_ok; profile_ok
             [[ -d $arg ]] || fail 'source root required'
             local source_root version destination record path
@@ -567,7 +704,7 @@ admin_main() {
             record=$STATE_DIR/install/dkms-$version-$(date +%s%N)
             mkdir -m 700 -p "$record"
             cp "$CONFIG" "$record/config-before"
-            sha256sum "$MODULE_FILE" > "$record/enrolled-module-before.sha256"
+            if [[ -n $MODULE_FILE ]]; then sha256sum "$MODULE_FILE" > "$record/enrolled-module-before.sha256"; fi
             dkms status > "$record/status-before.txt"
             install -d -m 0755 "$destination" "$destination/src/driver" "$destination/packaging"
             for path in "$source_root"/src/driver/*.c "$source_root"/src/driver/*.h "$source_root"/src/driver/Makefile; do
@@ -578,11 +715,11 @@ admin_main() {
             install -m 0644 "$source_root/packaging/dkms.conf" "$destination/dkms.conf"
             install -m 0644 "$source_root/packaging/dkms.mk" "$destination/packaging/"
             install -m 0644 "$source_root/VERSION" "$source_root/LICENSE" "$source_root/THIRD_PARTY.md" "$destination/"
-            dkms add -m pve-idisp-guard -v "$version" >> "$record/dkms.log" 2>&1
-            dkms build -m pve-idisp-guard -v "$version" -k "$EXPECTED_KERNEL" >> "$record/dkms.log" 2>&1
-            dkms install -m pve-idisp-guard -v "$version" -k "$EXPECTED_KERNEL" >> "$record/dkms.log" 2>&1
+            dkms_step "$record/dkms.log" add -m pve-idisp-guard -v "$version" || return $?
+            dkms_step "$record/dkms.log" build -m pve-idisp-guard -v "$version" -k "$EXPECTED_KERNEL" || return $?
+            dkms_step "$record/dkms.log" install -m pve-idisp-guard -v "$version" -k "$EXPECTED_KERNEL" || return $?
             cmp "$CONFIG" "$record/config-before"
-            sha256sum -c "$record/enrolled-module-before.sha256" >> "$record/dkms.log"
+            if [[ -n $MODULE_FILE ]]; then sha256sum -c "$record/enrolled-module-before.sha256" >> "$record/dkms.log"; fi
             dkms status -m pve-idisp-guard | tee "$record/status-after.txt"
             printf 'DKMS registered. Enrolled module and configuration unchanged; log: %s\n' "$record"
             ;;
@@ -590,8 +727,8 @@ admin_main() {
             command -v dkms >/dev/null || fail 'dkms is not installed'
             dkms status -m pve-idisp-guard
             if [[ $EXPECTED_KERNEL == auto ]]; then kernel_resolve; fi
-            printf 'Enrolled kernel: %s\nEnrolled artifact: %s\nEnrolled hash: %s\n' "$EXPECTED_KERNEL" "$MODULE_FILE" "$MODULE_SHA256"
-            printf 'DKMS module for enrolled kernel: '
+            printf 'Selection source: %s\nSelected kernel: %s\nSelected artifact: %s\nSelected hash: %s\n' "$MODULE_ORIGIN" "$EXPECTED_KERNEL" "$MODULE_FILE" "$MODULE_SHA256"
+            printf 'DKMS module for selected kernel: '
             modinfo -k "$EXPECTED_KERNEL" -n "$MODULE" || true
             ;;
         dkms-remove)

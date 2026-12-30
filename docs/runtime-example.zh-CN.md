@@ -37,9 +37,10 @@
 
 | 路径 | 作用 |
 | --- | --- |
-| `/usr/src/pve-idisp-guard-0.4.0-rc4/` | 项目内核源码、构建配置和许可证 |
-| `/var/lib/dkms/pve-idisp-guard/0.4.0-rc4/` | 本项目的 DKMS 构建状态、签名产物和日志 |
+| `/usr/src/pve-idisp-guard-<VERSION>/` | 已登记版本的项目内核源码、构建配置和许可证 |
+| `/var/lib/dkms/pve-idisp-guard/<VERSION>/` | 本项目的 DKMS 构建状态、签名产物和日志 |
 | `/lib/modules/7.0.14-32-pve/updates/dkms/pve_idisp_live.ko` | DKMS 安装的候选产物，不覆盖上面的运行副本 |
+| `/var/lib/pve-idisp-guard/102/boot/<BOOT_ID>/dkms/` | 无批准记录并自动选用 DKMS 时，首次受保护启动保存的选择记录和模块副本 |
 
 ```sh
 idisp-ctl dkms-status /etc/pve-idisp-guard/102.conf
@@ -64,7 +65,7 @@ exec /usr/sbin/idisp-ctl hook /etc/pve-idisp-guard/102.conf "$@"
 
 ## 2. 管理员配置
 
-本机使用自动模式，具体内核和哈希由批准记录解析。初次安装的固定配置仍按通用模板登记，验收后再使用 `kernel-auto` 转换，不直接照抄 `auto` 而省略记录。
+本例中当前内核已有批准记录。切换到没有登记目录的新内核后，自动模式会检查本次启动副本和 [DKMS 安装结果](kernel-selection.zh-CN.md)。初次安装的固定配置仍按通用模板登记，验收后再使用 `kernel-auto` 转换。
 
 ```ini
 VMID=102
@@ -114,9 +115,10 @@ socket 存在不能证明 QEMU 存活；守护进程还校验 PID、starttime �
 
 ```sh
 lsmod | grep '^pve_idisp_live '
-record=/var/lib/pve-idisp-guard/102/kernels/$(uname -r)/approved.json
-hash=$(jq -er .sha256 "$record")
-artifact=/var/lib/pve-idisp-guard/102/kernels/$(uname -r)/modules/$hash.ko
+selection=$(idisp-ctl kernel-status /etc/pve-idisp-guard/102.conf)
+printf '%s\n' "$selection"
+artifact=$(printf '%s\n' "$selection" | sed -n 's/^Selected module: //p')
+test -f "$artifact"
 modinfo -F vermagic "$artifact"
 modinfo -F depends "$artifact"
 sha256sum "$artifact"

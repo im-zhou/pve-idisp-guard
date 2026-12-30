@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 KERNEL_CC ?= gcc-14
+SYMBOLS_FILE ?= dkms-undefined-symbols.txt
+module_file := src/driver/pve_idisp_live.ko
 .PHONY: all
 all:
-	@test -n "$(KERNEL_VERSION)" && test -d "$(KERNEL_SOURCE_DIR)"
-	@printf '%s\n' "$(KERNEL_VERSION)" | grep -Eq '^7\.0\.[0-9]+-[0-9]+-pve$$' || { echo 'Unsupported DKMS build range' >&2; exit 1; }
+	@test -n "$(KERNEL_VERSION)" && test -n "$(KERNEL_SOURCE_DIR)" && \
+		test -f "$(KERNEL_SOURCE_DIR)/Makefile" || { echo "Missing kernel release or headers for $(KERNEL_VERSION)" >&2; exit 1; }
+	@echo "Building pve_idisp_live for $(KERNEL_VERSION) with $(KERNEL_CC)"
 	nice -n 19 ionice -c 3 $(MAKE) -C "$(KERNEL_SOURCE_DIR)" M="$(CURDIR)/src/driver" CC="$(KERNEL_CC)" W=1 -j1 modules
-	@nm -u src/driver/pve_idisp_live.ko > dkms-undefined-symbols.txt
-	@if grep -Eq ' U (_*vfio_pci_|vfio_config_|vfio_vga_)' dkms-undefined-symbols.txt; then echo 'Unexpected shared VFIO PCI imports' >&2; exit 1; fi
+	@magic=$$(modinfo -F vermagic "$(module_file)") && test "$${magic%% *}" = "$(KERNEL_VERSION)" || \
+		{ echo "Module vermagic does not match $(KERNEL_VERSION)" >&2; exit 1; }
+	@nm -u "$(module_file)" > "$(SYMBOLS_FILE)"
+	@awk '$$1 == "U" && $$2 ~ /^(_*vfio_pci_|vfio_config_|vfio_vga_)/ { print "Unexpected shared VFIO PCI import", $$2; exit 1 }' "$(SYMBOLS_FILE)" >&2

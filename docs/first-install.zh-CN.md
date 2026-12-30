@@ -79,13 +79,13 @@ git clone "$IDISP_REPO_URL" pve-idisp-guard && cd pve-idisp-guard
 
 ### 方式 B：源码压缩包
 
-将可信发布包和校验文件传到 PVE，核对 SHA256 后解压。以下文件名以 `0.4.0-rc5` 源码包为例，实际名称可能含文档修订后缀，需按下载文件调整：
+将可信发布包和校验文件传到 PVE，核对 SHA256 后解压。以下文件名以 `0.4.0-rc6` 源码包为例，实际名称按下载文件调整。
 
 ```sh
 install -d -m 0700 /root/src
 cd /root/src
-tar -xzf /root/pve-idisp-guard-0.4.0-rc5.tar.gz
-cd pve-idisp-guard-0.4.0-rc5
+tar -xzf /root/pve-idisp-guard-0.4.0-rc6.tar.gz
+cd pve-idisp-guard-0.4.0-rc6
 ```
 
 源码包不含 `.git` 也可以编译和安装。进入源码根目录后，确认能看到 `Makefile`、`VERSION`、`src/`、`examples/` 和 `docs/`。下文的 `make`、`build/` 和 `examples/` 均以这个目录为起点。
@@ -144,7 +144,8 @@ install -d -m 0700 /etc/pve-idisp-guard
 (
     set -eC
     umask 077
-    test "${IDISP_KERNEL:?}" = 7.0.14-32-pve
+    test "${IDISP_KERNEL:?}" = "$(uname -r)"
+    [[ $(modinfo -F vermagic "build/$IDISP_KERNEL/pve_idisp_live.ko") == "$IDISP_KERNEL "* ]]
     [[ ${IDISP_VM:?} =~ ^[1-9][0-9]{2,5}$ ]]
     [[ ${IDISP_HASH:?} =~ ^[0-9a-f]{64}$ ]]
     test "$IDISP_CONFIG" = "/etc/pve-idisp-guard/$IDISP_VM.conf"
@@ -275,15 +276,15 @@ idisp-ctl kernel-auto "$IDISP_CONFIG"
 idisp-ctl kernel-status "$IDISP_CONFIG"
 ```
 
-该命令生成批准记录并把配置中的内核和哈希同时设为 `auto`，不重载驱动或重启 VM。不要直接手改两个值为 `auto`。新内核仍需先验证一次再批准，见 [模块选择与兼容性贡献](kernel-selection.zh-CN.md)。
+该命令生成批准记录并把配置中的内核和哈希同时设为 `auto`，不重载驱动或重启 VM。原批准对象优先。没有当前内核登记目录时，会自动选择已安装且校验通过的 DKMS 模块，详见[模块选择](kernel-selection.zh-CN.md)。
 
-需要随内核/headers 安装自动编译候选模块时，再接入 [DKMS](dkms.zh-CN.md)。DKMS 的“编译、签名、安装”不等于硬件验收，不会自动覆盖已验证运行对象或批准未经测试的内核；也不负责从 GitHub 更新项目源码。
+需要随内核安装自动编译时，再接入 [DKMS](dkms.zh-CN.md)。DKMS 不覆盖已批准对象，也不会从 GitHub 更新项目源码。首次使用新内核时仍需验证设备和客体生命周期。
 
 ## 11. 常见问题与停止条件
 
 | 现象 | 下一步 |
 | --- | --- |
-| `Unsupported kernel` / `kernel differs` | 确认运行内核。首次安装只用已支持版本；新内核先移植验证，不删除版本检查 |
+| `kernel differs` / `unsupported kernel release format` | 检查完整运行内核与固定配置是否一致，自动选择要求标准 PVE 内核版本格式 |
 | headers 包不存在 / 模块构建失败 | 检查软件源、完整内核版本及 `driver-build.log`，不要继续安装 |
 | `module artifact changed` / vermagic 不符 | 核对选中的文件、内核、签名后的哈希和批准记录，不将重新计算哈希作为绕过检查的手段 |
 | `Key was rejected` / 签名相关拒绝 | 检查模块签名和内核信任链，按本机 Secure Boot 流程处理 |
@@ -292,7 +293,7 @@ idisp-ctl kernel-status "$IDISP_CONFIG"
 | seed、帧推进或显示路径检查失败 | 检查显示器连接、原生 i915 和实际管线；不要写入猜测的寄存器值 |
 | `installation already prepared` / 已有 hook | 查看首次登记与接入记录，确认是否在现有部署上误跑；不要删除记录或盲目替换 hook |
 | `VM configuration changed` | 停机后执行 `idisp-ctl re-enroll CONFIG` 审阅非保护字段，不覆盖 `expected-vm.conf` 以强行通过 |
-| `auto` 没有当前内核批准记录 | 使用已验证内核，或完成新内核测试后明确登记；编译成功不等于批准 |
+| `auto` 找不到可用模块 | 检查已有登记目录是否完整，再用 `dkms status` 和 `modinfo` 核对当前内核的安装结果，参阅 [DKMS 排查](dkms.zh-CN.md) |
 | 服务 active，但 `locked=true` | 查看持久状态中的锁定原因及日志，先排查；重启服务不会清锁或补发启动 |
 | Windows 重启后只关机 | 检查控制器是否监控、锁定或被停用，以及是否收到重启意图、原生检查是否通过；不要反复强启 |
 

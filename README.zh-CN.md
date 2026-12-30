@@ -69,7 +69,7 @@ apt update && apt install -y --no-install-recommends build-essential gcc-14 libj
 
 `build-essential` 会带入 GCC、Make 和 libc 开发文件；显式安装 `gcc-14` 与脚本默认编译器对应。`libjson-c-dev` 用于用户态程序，`libelf-dev`、`libssl-dev` 和 `pahole` 用于内核构建工具及调试信息处理，Git 用于获取和打包源码，jq 用于测试及运行检查。headers 必须对应正在运行的完整内核版本；本机解析为 `proxmox-headers-7.0.14-32-pve`。`linux-libc-dev` 提供用户态接口头文件，默认 headers 元包也不保证选择当前运行的版本。如果软件源已经不提供匹配版本，应先取得对应的官方 headers 包，不能改用其他内核的 headers。
 
-这条命令不执行系统全量升级，但 `apt install` 可能为满足依赖更新相关软件包，执行前应审阅安装计划。当前支持范围仍为 `7.0.14-32-pve`；安装其他版本的 headers 不代表驱动已经适配。
+这条命令不执行系统全量升级，但 `apt install` 可能为满足依赖更新相关软件包，执行前应审阅安装计划。当前完成硬件验证的内核为 `7.0.14-32-pve`。其他版本可尝试构建，实测范围见[验证记录](docs/validation.md)。
 
 ```sh
 make CC=gcc-14
@@ -79,17 +79,17 @@ make modules
 make install
 ```
 
-单元和 QMP 模拟测试不访问 PCI 或实际 VM 配置；集成测试使用独立的测试二进制和临时目录。模块编译不会加载模块。新构建产物的 SHA256 必须写入目标配置，并在目标机器验证。
+单元和 QMP 模拟测试不访问 PCI 或实际 VM 配置。集成测试使用独立的测试二进制和临时目录。模块编译不会加载模块。首次固定登记时，将产物的 SHA256 写入目标配置并在目标机器验证。
 
 将 `examples/adlp.conf` 复制到 `/etc/pve-idisp-guard/<VMID>.conf`，设置 VM ID、对应路径、内核和模块 SHA256，权限设为 root:root、0600。示例 VM ID `200` 必须替换为目标 VM。`hostpci0` 必须为 GPU，`hostpci1` 必须为 HDA。
 
-初始验收完成后，可启用 [按内核自动选择模块](docs/kernel-selection.zh-CN.md)。`idisp-ctl kernel-auto CONFIG` 导入当前已验证模块，将内核和哈希设为 `auto`，以后从该内核的批准记录自动读取，不再手工抄写。新内核验证一次后通过 `kernel-approve` 登记；没有批准记录或实际健康检查失败时仍会拒绝启动。
+初始验收完成后，可启用[按内核自动选择模块](docs/kernel-selection.zh-CN.md)。`idisp-ctl kernel-auto CONFIG` 导入当前已验证模块，将内核和哈希设为 `auto`。**从 rc6 起，已有的 `auto` 配置也会在新内核没有登记目录时自动选择合格的 DKMS 安装产物。** 原批准记录优先，记录损坏或设备检查失败时仍会拒绝启动。若希望只加载指定版本与哈希，请保留固定配置。
 
 仅停止目标 VM，确认 GPU/HDA/SMBus/SPI 归还原生驱动后执行：
 
 ```sh
 idisp-ctl check /etc/pve-idisp-guard/200.conf
-idisp-ctl prepare /etc/pve-idisp-guard/200.conf build/7.0.14-32-pve
+idisp-ctl prepare /etc/pve-idisp-guard/200.conf "build/$(uname -r)"
 idisp-ctl activate /etc/pve-idisp-guard/200.conf
 idisp-ctl enable /etc/pve-idisp-guard/200.conf
 qm start 200
@@ -97,16 +97,18 @@ qm start 200
 
 `prepare` 保存早期日志、配置和原生 seed；`activate` 通过 PVE digest 只修改两个 PCI 字段、hook 和 QEMU 参数。已有 hook 需要先合并其职责，或明确使用 `--replace-hook`。安装命令不会自行启停 VM。
 
-新宿主启动周期的首次受保护启动，需要 hook 重新验证原生硬件并采集 seed；内核或显示状态不符合时拒绝启动。常驻服务不会因宿主开机而主动启动 VM。
+每次宿主开机后的首次受保护启动都由 hook 重新验证原生硬件并采集 seed。内核或显示状态不符合时拒绝启动。开机自启由 PVE 的 `onboot` 和 `startup` 控制。
 
 ## apt 升级与内核兼容性
 
-用户态程序通过 `make install` 安装，仍由项目管理。可选的 [DKMS 自动构建](docs/dkms.zh-CN.md) 在内核/headers 安装时，为 PVE `7.0.x` 系列尝试编译、签名和安装内核模块；其他系列跳过。每 VM 的已验证副本、哈希和完整内核检查独立保留，DKMS 不会在运行中替换它们。普通软件升级不会自动移植驱动或更新项目源码。
+用户态程序通过 `make install` 安装。可选的 [DKMS 自动构建](docs/dkms.zh-CN.md) 在 x86_64 上按目标内核和匹配的 headers 尝试构建，已取消内核版本白名单。编译、vermagic 或私有 VFIO 符号检查失败会报错并中止本次构建。缺少 headers 时，系统钩子可能跳过构建。切换内核前必须确认对应版本显示 `installed`。
+
+已有部署请按[版本升级步骤](docs/dkms.zh-CN.md#升级已有部署)安装用户态文件并登记新版源码。仅拉取 Git 或升级 APT 包不会更新已登记的 DKMS 源码。
 
 基础安装完成后，可选 DKMS 登记方式如下：
 
 ```sh
-apt update && apt install -y --no-install-recommends dkms proxmox-headers-7.0
+apt install --no-install-recommends dkms "proxmox-headers-$(uname -r)" proxmox-default-headers
 idisp-ctl dkms-install /etc/pve-idisp-guard/200.conf "$PWD"
 idisp-ctl dkms-status /etc/pve-idisp-guard/200.conf
 ```
@@ -114,12 +116,12 @@ idisp-ctl dkms-status /etc/pve-idisp-guard/200.conf
 | 更新内容 | 对当前运行和后续使用的影响 |
 | --- | --- |
 | `apt update` | 只刷新软件包索引，不安装软件或切换内核 |
-| 编译器、开发包、headers | 影响后续构建；登记 DKMS 后，内核/headers 安装触发自动构建。单独升级编译器不保证重建已安装模块 |
+| 编译器、开发包、headers | 登记 DKMS 后，系统内核钩子在匹配 headers 可用时尝试自动构建。单独升级编译器不保证重建已安装模块 |
 | libc、json-c、Bash、jq、systemd 等依赖 | 兼容更新通常可继续使用；服务重启或下次执行会使用更新后的依赖，需检查控制器状态和动态库依赖 |
 | `pve-qemu-kvm`、`qemu-server`、PVE 管理组件 | 可能改变 QMP、hook、设备接管或退出清理行为；新启动的 QEMU 使用新程序，需要验证强停、再启动和自动冷恢复 |
 | 内核及原生 i915/HDA 驱动、GPU 固件 | 安装新内核通常不立即替换运行中的内核；切换内核或下次原生驱动/固件初始化时可能改变行为，必须重新验证 |
 
-运行时检查完整内核版本，模块还受 vermagic、符号版本和哈希约束。即使只是 PVE 内核包修订号变化，也不能复用为另一个内核编译的模块。固定模式要求匹配登记值；`auto` 模式从当前内核的批准记录选取模块，不因与上次启动版本不同而拒绝。没有批准记录或实际检查失败时仍会拦截，不能只改 `EXPECTED_KERNEL` 或删除检查来绕过限制。Linux 不承诺稳定的内核内部模块接口，匹配 headers、重新编译只是适配的必要步骤，还需检查私有 VFIO core、DRM/HDA 接口及硬件复位流程。[Linux 内核接口说明](https://docs.kernel.org/process/stable-api-nonsense.html)
+运行时按完整的 PVE 内核版本选择模块，核对 vermagic、接口和哈希。`auto` 优先使用当前内核的批准对象，其次是本次宿主启动已选定的副本，最后检查已安装的 DKMS 模块。首次受保护启动时会保存该副本，防止软件更新改变运行中的选择。更换内核后仍需验证私有 VFIO core、DRM/HDA、复位与恢复流程，详见 [Linux 内核接口说明](https://docs.kernel.org/process/stable-api-nonsense.html)。
 
 升级前保存配置、程序、hook、模块、状态和日志，审阅 apt 的变更列表，并保留已验证内核及其 headers。软件包维护脚本可能重启服务，不能仅凭“尚未重启 PVE”判断升级对运行完全无影响。内核切换要安排独立维护窗口；重启宿主机会中断本机承载网络的虚拟机。
 
