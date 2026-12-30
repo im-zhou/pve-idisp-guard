@@ -70,6 +70,13 @@ See [Removal and cleanup](docs/uninstall.md) to remove one driver version or uni
 
 ### State and logs
 
-For VM 200, state and history are in `/opt/pve-idisp-guard/vm/200/`.
+The daemon writes one line per event to the journal. With default settings, `journalctl -u pve-idisp-recover@200.service -o cat` shows the following for a guest reset.
+
+```text
+VM 200 | QMP SHUTDOWN reason=guest-reset guest=true
+VM 200 | Reset requested, waiting 5s (0/3 starts used in 600s)
+```
+
+For VM 200, state and history are in `/opt/pve-idisp-guard/vm/200/`. Scripts can read `runtime/events.jsonl` there. Each QMP entry keeps the full event in its `message` field.
 
 `HISTORY_KEEP` defaults to three records per category and hook phase. Control and event logs rotate at 4 MiB.

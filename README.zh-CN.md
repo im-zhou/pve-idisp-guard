@@ -70,6 +70,17 @@ idisp-ctl driver-update 200 --check && idisp-ctl driver-update 200
 
 ### 状态与日志
 
+用 `journalctl -u pve-idisp-recover@200.service -o cat` 查看服务日志，每条事件一行
+
+默认配置下，虚拟机请求重启时会看到
+
+```text
+VM 200 | QMP SHUTDOWN reason=guest-reset guest=true
+VM 200 | Reset requested, waiting 5s (0/3 starts used in 600s)
+```
+
 VM 200 的状态和历史记录位于 `/opt/pve-idisp-guard/vm/200/`
+
+脚本可读取该目录下的 `runtime/events.jsonl`，其中 QMP 记录的 `message` 字段保留完整事件
 
 每类记录和每个 hook 阶段默认保留 3 份（`HISTORY_KEEP`），控制日志和事件日志按 4 MiB 轮转

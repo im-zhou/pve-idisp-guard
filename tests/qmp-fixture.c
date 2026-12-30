@@ -37,9 +37,17 @@ int main(int argc, char **argv)
             /* The writer may have opened the file but not written the event yet. */
             if (fields != 1) { usleep(10000); continue; }
             unlink(trigger);
-            const char *event=!strcmp(kind,"reset")?"{\"event\":\"SHUTDOWN\",\"data\":{\"reason\":\"guest-reset\",\"guest\":true}}\r\n":
+            const char *event=!strcmp(kind,"mixed")?
+                "{\"event\":\"STOP\"}\r\n"
+                "{\"event\":\"RESET\",\"data\":{\"guest\":false,\"reason\":\"host-qmp-system-reset\",\"extra\":\"file-only\"}}\r\n"
+                "{\"event\":\"RESUME\",\"data\":{\"reason\":\"bad\\nline\",\"guest\":\"true\"}}\r\n"
+                "{\"event\":null,\"data\":{\"reason\":{\"private\":1}}}\r\n":
+                !strcmp(kind,"reset")?"{\"event\":\"SHUTDOWN\",\"data\":{\"reason\":\"guest-reset\",\"guest\":true}}\r\n":
                 !strcmp(kind,"normal")?"{\"event\":\"SHUTDOWN\",\"data\":{\"reason\":\"guest-shutdown\",\"guest\":true}}\r\n":"";
-            send(client,event,strlen(event),MSG_NOSIGNAL);break;
+            send(client,event,strlen(event),MSG_NOSIGNAL);
+            /* Keep the PID file and connection alive for non-shutdown events. */
+            if (!strcmp(kind,"mixed")) continue;
+            break;
         }
         struct pollfd p={.fd=client,.events=POLLIN};
         if(poll(&p,1,100)<=0)continue;

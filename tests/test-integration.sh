@@ -95,6 +95,24 @@ for log in events.jsonl control.log; do
     [[ $(cat "$case_dir/vm/9001/snapshots/$log.3") == 2 && ! -e $case_dir/vm/9001/snapshots/$log.4 ]]
 done
 echo normal > "$case_dir/trigger"; wait_for phase idle; starts 0; cleanup; controller=
+grep -Fxq 'VM 9001 | QMP SHUTDOWN reason=guest-shutdown guest=true' "$case_dir/controller.log"
+grep -Fxq 'VM 9001 | Shutdown without a reset request, skipping restart' "$case_dir/controller.log"
+# Only selected QMP fields reach the journal, even for unexpected payloads.
+setup mixed; launch; echo mixed > "$case_dir/trigger"
+wait_for grep -Fxq 'VM 9001 | QMP unknown' "$case_dir/controller.log"
+phase watch; starts 0; cleanup; controller=
+cmp <(grep -F ' | QMP ' "$case_dir/controller.log") - <<'LOG'
+VM 9001 | QMP STOP
+VM 9001 | QMP RESET reason=host-qmp-system-reset guest=false
+VM 9001 | QMP RESUME
+VM 9001 | QMP unknown
+LOG
+if grep -Ev '^VM 9001 \| [^{}]+$' "$case_dir/controller.log"; then exit 1; fi
+jq -se 'all(.[]; .vmid == 9001 and (.time | type) == "number" and (.boottime | type) == "number")
+    and ([.[] | select(.event == "qmp-event") | .message | fromjson] |
+        length == 4 and .[1].data.extra == "file-only" and .[2].data.reason == "bad\nline"
+        and .[3].data.reason.private == 1)' "$case_dir/vm/9001/runtime/events.jsonl" >/dev/null
+echo 'Journal summaries and full JSONL events passed'
 # A PVE-initiated reboot can span the first arm and a periodic live probe.
 # qmeventd starts the replacement. The next guest reset still recovers once.
 setup pve-reboot; touch "$case_dir/PVE_REBOOT"; launch
@@ -107,6 +125,7 @@ phase watch; cleanup; controller=
 setup pve-reset-race; launch; touch "$case_dir/PVE_REBOOT"
 echo reset > "$case_dir/trigger"; wait_for phase idle; starts 0
 grep -q 'pve-owns-reboot' "$case_dir/vm/9001/runtime/events.jsonl"
+grep -Fxq 'VM 9001 | Restart cancelled, PVE is handling the reboot' "$case_dir/controller.log"
 jq -e '.locked == false and (.attempts | length) == 0' "$case_dir/vm/9001/runtime/recovery-state.json" >/dev/null
 cleanup; controller=
 setup pve-backoff; launch; echo reset > "$case_dir/trigger"; wait_for phase backoff
@@ -152,9 +171,17 @@ wait_for history_done
 cleanup; controller=
 [[ $(find "$history" -mindepth 1 -maxdepth 1 -type d | wc -l) == 3 ]]
 [[ $(find "$history" -name trigger.json | wc -l) == 3 ]]
+grep -Fxq 'VM 9001 | QMP SHUTDOWN reason=guest-reset guest=true' "$case_dir/controller.log"
+grep -Fxq 'VM 9001 | Reset requested, waiting 1s (0/2 starts used in 600s)' "$case_dir/controller.log"
+grep -Fxq 'VM 9001 | Recovery locked (reason=restart-rate-limit)' "$case_dir/controller.log"
+jq -se 'any(.[]; .event == "reset-request" and .message == "delay=1 recent=0 limit=2")' \
+    "$case_dir/vm/9001/runtime/events.jsonl" >/dev/null
+jq -se 'all(.[]; .event == "SHUTDOWN" and .data.reason == "guest-reset" and .data.guest == true)' \
+    "$history"/*/trigger.json >/dev/null
 "$root/build/idisp-daemon-test" --config "$case_dir/config" > "$case_dir/restart.log" 2>&1 & controller=$!
 sleep 1; phase locked; starts 2; cleanup; controller=
-"$root/build/idisp-daemon-test" --config "$case_dir/config" --unlock --reset-budget
+"$root/build/idisp-daemon-test" --config "$case_dir/config" --unlock --reset-budget > "$case_dir/unlock.log"
+grep -Fxq 'VM 9001 | Recovery unlocked, restart count reset' "$case_dir/unlock.log"
 phase idle
 setup health-failure; touch "$case_dir/FAIL_HEALTH"; launch; echo reset > "$case_dir/trigger"; wait_for phase locked; starts 0; cleanup; controller=
 setup start-failure; touch "$case_dir/FAIL_START"; launch; echo reset > "$case_dir/trigger"; wait_for phase locked; starts 1; cleanup; controller=

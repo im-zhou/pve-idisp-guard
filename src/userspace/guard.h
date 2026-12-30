@@ -36,7 +36,8 @@ int secure_dir(const char *);
 int atomic_json(const char *, json_object *);
 json_object *load_json(const char *);
 int run_program(char *const [], const char *, unsigned);
-void event_log(const struct settings *, const char *, const char *);
+void event_log(const struct settings *, const char *, const char *, const char *, ...)
+    __attribute__((format(printf, 4, 5)));
 int runtime_call(const struct settings *, const char *, const char *, const char *);
 int stop_token(const struct settings *, char *, size_t);
 bool reset_intent(json_object *);

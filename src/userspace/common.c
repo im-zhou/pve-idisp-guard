@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -272,8 +273,19 @@ static void rotate_log(const struct settings *s, const char *name, const char *p
     }
 }
 
-void event_log(const struct settings *s, const char *event, const char *message)
+/* systemd captures stdout. Keep the stable event codes and full diagnostics
+ * in events.jsonl, and print only the caller's summary to the journal. */
+void event_log(const struct settings *s, const char *event, const char *message,
+               const char *summary, ...)
 {
+    va_list args;
+    printf("VM %u | ", s->vmid);
+    va_start(args, summary);
+    vprintf(summary, args);
+    va_end(args);
+    putchar('\n');
+    fflush(stdout);
+
     json_object *obj = json_object_new_object();
     char path[8192];
     int fd;
@@ -283,7 +295,6 @@ void event_log(const struct settings *s, const char *event, const char *message)
     json_object_object_add(obj, "event", json_object_new_string(event));
     json_object_object_add(obj, "message", json_object_new_string(message));
     const char *text = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
-    fprintf(stdout, "%s\n", text); fflush(stdout);
     snprintf(path, sizeof(path), "%s/events.jsonl", s->state);
     rotate_log(s, "events.jsonl", path);
     fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);

@@ -1,5 +1,17 @@
 # Validation
 
+## 0.6.4
+
+The following checks passed in isolated x86_64 Linux guests with GCC 14.
+
+| Check | Coverage |
+| --- | --- |
+| Journal output | `systemd-cat` sent daemon output to `systemd-journald` 257. For a simulated guest reset followed by a normal shutdown, `journalctl` showed nine single-line summaries matching nine JSONL records |
+| `make check-integration` | QMP events with missing, malformed and multiline fields, full JSONL and trigger records, recovery, cancellation, rate limits, locks, unlock and log rotation |
+| `make check` and installation | Policy, configuration, CLI, history and DKMS fixtures, staged installation and installed version output |
+
+The driver source is unchanged from 0.6.3. These checks used simulated QMP and PVE operations and did not exercise physical devices.
+
 ## 0.6.3
 
 The following checks passed in an isolated x86_64 Linux guest with GCC 14.
