@@ -40,6 +40,8 @@ check: userspace build/test-policy build/test-tasks build/idisp-ctl-test
 	bash tests/test-control.sh
 	bash tests/test-cli.sh
 	bash tests/test-history.sh
+	bash tests/test-temporary.sh
+	bash tests/test-diagnostics.sh
 	bash tests/test-migration.sh
 	bash tests/test-dkms.sh
 	bash tests/test-dkms-source.sh

@@ -15,13 +15,14 @@ load_config() {
     local mode key value
     mode=$(stat -c %a "$CONFIG"); (( (8#$mode & 8#022) == 0 )) || fail 'configuration is writable by group/others'
     RESTART_LIMIT=3 RESTART_WINDOW=600 BACKOFF_INITIAL=5 BACKOFF_MAX=120 STABLE_SECONDS=300 CLOSE_TIMEOUT=120 START_TIMEOUT=180
-    GATEWAY= STORAGE=local PROFILE=adlp-46a6-51c8 HISTORY_KEEP=3
+    STORAGE=local PROFILE=adlp-46a6-51c8 HISTORY_KEEP=3
     VMID= GPU_BDF= HDA_BDF=
     while IFS='=' read -r key value || [[ -n $key ]]; do
         [[ -z $key || $key == \#* ]] && continue
         [[ $value =~ ^[a-zA-Z0-9_./:-]+$ ]] || fail "invalid value for $key"
         case $key in
-            VMID|HISTORY_KEEP|PROFILE|GPU_BDF|HDA_BDF|STORAGE|GATEWAY|RESTART_LIMIT|RESTART_WINDOW|BACKOFF_INITIAL|BACKOFF_MAX|STABLE_SECONDS|CLOSE_TIMEOUT|START_TIMEOUT) printf -v "$key" '%s' "$value" ;;
+            GATEWAY) ;; # Ignored for compatibility with older configurations.
+            VMID|HISTORY_KEEP|PROFILE|GPU_BDF|HDA_BDF|STORAGE|RESTART_LIMIT|RESTART_WINDOW|BACKOFF_INITIAL|BACKOFF_MAX|STABLE_SECONDS|CLOSE_TIMEOUT|START_TIMEOUT) printf -v "$key" '%s' "$value" ;;
             *) fail "unknown configuration key: $key" ;;
         esac
     done < "$CONFIG"
@@ -73,11 +74,110 @@ trusted_tree() {
         dir=${dir%/*}
     done
 }
+# Hold a shared lock from before mktemp through rename or the EXIT trap.
+# A hook or an administration job can outlive the service that launched it.
+use_tmp_dir() {
+    exec {tmpfd}<"$TMP_DIR"
+    flock -s "$tmpfd"
+}
+
+# Called only for exact project names below trusted, VM-private directories.
+remove_idle_temp() {
+    local entry=$1 owner=$2 unsafe changed parent errors rc=0
+    local -a paths
+    [[ ! -L $entry && ( -f $entry || -d $entry ) ]] || return 0
+    if [[ $owner == legacy ]]; then
+        # Pre-lock scripts can be idle at a prompt. Only reclaim entries
+        # whose last metadata change predates this host boot.
+        changed=$(stat -c %Z "$entry")
+        [[ $changed =~ ^[0-9]+$ && $changed -lt $boot_time ]] || return 0
+    else
+        [[ ! -e /proc/$owner ]] || return 0
+    fi
+    # Exclude mount points on the path and inside it, including bind mounts
+    # on the same device that --one-file-system cannot detect.
+    [[ $entry == "$VM_DIR/"* && $mounts != *$'\n'"$entry/"* ]] || return 0
+    parent=$entry
+    while [[ $parent != "$VM_DIR" ]]; do
+        [[ $mounts != *$'\n'"$parent"$'\n'* ]] || return 0
+        parent=${parent%/*}
+    done
+    unsafe=$(find "$entry" -xdev \( ! -uid "$EUID" -o -perm /022 -o \
+        ! \( -type d -o \( -type f -links 1 \) \) \) -print -quit)
+    [[ -z $unsafe ]] || return 0
+    # Protect readers outside the locking protocol, including open files
+    # anywhere below a work directory and processes using it as their cwd.
+    mapfile -d '' -t paths < <(find "$entry" -xdev -print0)
+    wait "$!"
+    errors=$(fuser -s "${paths[@]}" 2>&1) || rc=$?
+    (( rc != 0 )) || return 0
+    # fuser also reports some errors as status 1. Only accept a quiet miss.
+    [[ $rc == 1 && -z $errors ]] || { fail "cannot check active users of $entry: $errors"; return 1; }
+    if [[ -d $entry ]]; then
+        rm -rf --one-file-system -- "$entry"
+    else
+        rm -f -- "$entry"
+    fi
+}
+
+cleanup_temp_files() {
+    local prefix=$1.tmp entry suffix
+    for entry in "$prefix" "$prefix".*; do
+        [[ -f $entry && ! -L $entry ]] || continue
+        suffix=${entry#"$prefix"}
+        if [[ $suffix =~ ^\.([1-9][0-9]*)\.[a-zA-Z0-9]{6}$ ]]; then
+            remove_idle_temp "$entry" "${BASH_REMATCH[1]}"
+        elif [[ $2 == daemon && $suffix =~ ^\.([1-9][0-9]*)$ ]]; then
+            remove_idle_temp "$entry" "${BASH_REMATCH[1]}"
+        elif [[ $2 == shell && -z $suffix ]]; then
+            remove_idle_temp "$entry" legacy
+        fi
+    done
+}
+
+cleanup_temporary() (
+    local tmpfd entry name dir mounts boot_time rc=0 LC_ALL=C
+    trusted_tree "$TMP_DIR" "$IDISP_HOME"
+    trusted_tree "$STATE_DIR" "$IDISP_HOME"
+    exec {tmpfd}<"$TMP_DIR"
+    flock -n -E 75 "$tmpfd" || rc=$?
+    if (( rc == 75 )); then echo 'idisp: temporary files busy, skipping cleanup'; exit 0; fi
+    (( rc == 0 )) || exit "$rc"
+    boot_time=$(awk '$1 == "btime" { print $2 }' /proc/stat)
+    [[ $boot_time =~ ^[1-9][0-9]+$ ]] || fail 'cannot determine boot time'
+    mounts=$(awk '{print $5}' /proc/self/mountinfo)
+    [[ -n $mounts ]] || fail 'cannot determine mount points'
+    mounts=$'\n'$mounts$'\n'
+    shopt -s nullglob
+    for entry in "$TMP_DIR"/*; do
+        [[ -d $entry && ! -L $entry ]] || continue
+        name=${entry##*/}
+        if [[ $name =~ ^(boot|dkms|driver|hook|baseline|re-enroll)\.([1-9][0-9]*)\.[a-zA-Z0-9]{8}$ ]]; then
+            remove_idle_temp "$entry" "${BASH_REMATCH[2]}"
+        elif [[ $name =~ ^(boot|dkms|driver|hook|baseline|re-enroll|scope|monitor)\.[a-zA-Z0-9]{8}$ ]]; then
+            remove_idle_temp "$entry" legacy
+        fi
+    done
+    cleanup_temp_files "$STATE_DIR/recovery-state.json" daemon
+    cleanup_temp_files "$STATE_DIR/auto-attempt.json" shell
+    for dir in "$STATE_DIR"/boot/*; do
+        [[ -d $dir && ! -L $dir && ${dir##*/} =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]] || continue
+        trusted_tree "$dir" "$IDISP_HOME"
+        cleanup_temp_files "$dir/seed.conf" shell
+    done
+    trusted_tree "$SNAP_DIR/attempt" "$IDISP_HOME"
+    for dir in "$SNAP_DIR"/attempt/*; do
+        [[ -d $dir && ! -L $dir && ${dir##*/} =~ ^[0-9]{19}-id[a-zA-Z0-9]{6}$ ]] || continue
+        trusted_tree "$dir" "$IDISP_HOME"
+        cleanup_temp_files "$dir/trigger.json" daemon
+    done
+)
+
 # Only completed, project-named records in this VM's private tree expire.
 # Writers publish by rename. The daemon serializes recovery attempts.
 prune_records() (
     local kind=$1 keep=$HISTORY_KEEP dir entry name count=0
-    [[ $kind =~ ^(attempt|baseline|scope|boot|dkms|monitor|hook-[a-z-]+)$ ]] || fail 'invalid history category'
+    [[ $kind =~ ^(attempt|baseline|boot|dkms|hook-[a-z-]+)$ ]] || fail 'invalid history category'
     dir=$SNAP_DIR/$kind
     trusted_tree "$dir" "$IDISP_HOME"
     if [[ $kind == boot ]]; then keep=$((keep-1)); fi
@@ -94,8 +194,8 @@ prune_records() (
 )
 archive_record() {
     local kind=$1 work=$2 dir=$SNAP_DIR/$1 target
-    [[ $kind =~ ^(baseline|scope|boot|dkms|monitor|hook-[a-z-]+)$ ]] || fail 'invalid record type'
-    [[ ${work%/*} == "$TMP_DIR" && ${work##*/} =~ ^[a-z-]+\.[a-zA-Z0-9]{8}$ && -d $work && ! -L $work ]] || fail 'invalid temporary record'
+    [[ $kind =~ ^(baseline|boot|dkms|hook-[a-z-]+)$ ]] || fail 'invalid record type'
+    [[ ${work%/*} == "$TMP_DIR" && ${work##*/} =~ ^[a-z-]+\.[1-9][0-9]*\.[a-zA-Z0-9]{8}$ && -d $work && ! -L $work ]] || fail 'invalid temporary record'
     trusted_tree "$TMP_DIR" "$IDISP_HOME"
     trusted_tree "$SNAP_DIR" "$IDISP_HOME"
     mkdir -m 700 -p -- "$dir"
@@ -112,7 +212,7 @@ begin_boot() (
     for old in "$STATE_DIR"/boot/*; do
         [[ $old != "$BOOT_STATE" && -d $old && ! -L $old &&
            ${old##*/} =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]] || continue
-        work=$(mktemp -d "$TMP_DIR/boot.XXXXXXXX")
+        work=$(mktemp -d "$TMP_DIR/boot.$$.XXXXXXXX")
         printf '%s\n' "${old##*/}" > "$work/boot-id"
         mv -T -- "$old" "$work/data"
         rm -rf --one-file-system -- "$work/data/dkms"
@@ -209,7 +309,7 @@ stage_dkms_module() {
 cache_dkms_module() (
     local work
     begin_boot
-    work=$(mktemp -d "$TMP_DIR/dkms.XXXXXXXX")
+    work=$(mktemp -d "$TMP_DIR/dkms.$$.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     stage_dkms_module "$work"
     mv -T "$work" "$BOOT_STATE/dkms"
@@ -372,7 +472,7 @@ re_enroll() (
     exec 9>"$STATE_DIR/re-enroll.lock"
     flock -n 9 || fail 'another re-enrollment is running'
     stopped
-    work=$(mktemp -d "$TMP_DIR/re-enroll.XXXXXXXX")
+    work=$(mktemp -d "$TMP_DIR/re-enroll.$$.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     cp "$baseline" "$work/previous"
     cp "$VM_CONFIG" "$work/candidate"
@@ -390,7 +490,7 @@ re_enroll() (
     cmp -s "$work/previous" "$baseline" && cmp -s "$work/candidate" "$VM_CONFIG" ||
         fail 'configuration changed during review'
     local backup
-    backup=$(mktemp -d "$TMP_DIR/baseline.XXXXXXXX")
+    backup=$(mktemp -d "$TMP_DIR/baseline.$$.XXXXXXXX")
     cp "$work/previous" "$backup/expected-vm.conf"
     archive_record baseline "$backup"
     chmod 600 "$work/candidate"
@@ -443,53 +543,39 @@ codec_wait() {
     printf '%s\n' "$response"
     return 1
 }
-scope_capture() {
-    local dest=$1 conf id
-    mkdir -m 700 -p "$dest/vms"
-    printf '%s\n' "$BOOT_ID" > "$dest/boot-id"
-    for conf in /etc/pve/qemu-server/*.conf; do
+# Compare the same boot, VM set, configurations and process identities before
+# and after handoff without copying other guests' configurations into history.
+other_vm_state() {
+    local conf id hash identity LC_ALL=C
+    printf 'boot %s\n' "$BOOT_ID"
+    for conf in "${VM_CONFIG%/*}"/*.conf; do
         id=${conf##*/}; id=${id%.conf}; [[ $id == "$VMID" ]] && continue
-        cp -- "$conf" "$dest/vms/$id.conf"
-        "$UTIL" identity "/run/qemu-server/$id.pid" > "$dest/vms/$id.identity"
+        hash=$(sha256sum < "$conf") || return 1
+        identity=$("$UTIL" identity "/run/qemu-server/$id.pid") || return 1
+        printf '%s %s %s\n' "$id" "${hash%% *}" "$identity"
     done
-    ip -j address | jq -S --arg id "$VMID" '[.[] | select(.ifname | test("^(tap|fwbr|fwpr|fwln)"+$id+"[ip][0-9]+$") | not)]' > "$dest/address.json"
-    ip -j route | jq -S . > "$dest/route.json"
-    cp /etc/network/interfaces "$dest/interfaces"
 }
-scope_check() (
-    local before=$1 after id conf
-    [[ $(cat "$before/boot-id") == "$BOOT_ID" ]] || fail 'boot changed during operation'
-    for conf in "$before"/vms/*.conf; do
-        [[ -e $conf ]] || continue
-        id=${conf##*/}; id=${id%.conf}
-        cmp -s "$conf" "/etc/pve/qemu-server/$id.conf" || fail "other VM configuration changed: $id"
-        [[ $("$UTIL" identity "/run/qemu-server/$id.pid") == "$(cat "$before/vms/$id.identity")" ]] || fail "other VM identity changed: $id"
-    done
-    after=$(mktemp -d "$TMP_DIR/scope.XXXXXXXX")
-    trap 'archive_record scope "$after"' EXIT
-    scope_capture "$after"
-    cmp -s <(find "$before/vms" -name '*.conf' -printf '%f\n' | sort) <(find "$after/vms" -name '*.conf' -printf '%f\n' | sort) || fail 'other VM set changed during operation'
-    cmp -s "$before/address.json" "$after/address.json" && cmp -s "$before/route.json" "$after/route.json" && cmp -s "$before/interfaces" "$after/interfaces" || fail 'host network changed during operation'
-)
+kernel_log_tail() {
+    dmesg | tail -c 262144 > "$1"
+}
 snapshot() {
     local dest=$1 d p
     [[ ${dest%/*} == "$SNAP_DIR/attempt" && ${dest##*/} =~ ^[0-9]{19}-[a-zA-Z0-9]{8}$ && ! -L $dest ]] || fail 'invalid evidence path'
     mkdir -m 700 -p "$dest"
-    dmesg > "$dest/dmesg.txt"
-    journalctl -k -b --no-pager > "$dest/kernel-journal.txt"
+    kernel_log_tail "$dest/dmesg.txt"
     cp "$VM_CONFIG" "$dest/vm.conf"
     mkdir -m 700 -p "$dest/parameters"
     for p in /sys/module/"$MODULE"/parameters/*; do [[ ${p##*/} == exercise ]] || cat "$p" > "$dest/parameters/${p##*/}"; done
     for d in "${DEVICES[@]}"; do printf '%s %s\n' "$d" "$(owner "$d")"; done > "$dest/owners.txt"
-    scope_capture "$dest/scope-before"
+    other_vm_state > "$dest/other-vms.txt"
 }
 health() {
     local dest=$1
     guard; stopped; native_owners || fail 'native owners not restored'
     native_idle > "$dest/native-engines.txt"
     codec > "$dest/native-codecs.json"
-    [[ -z $GATEWAY ]] || ping -n -c 1 -W 1 "$GATEWAY" > "$dest/gateway.txt"
-    scope_check "$dest/scope-before"
+    other_vm_state | diff -u --label before --label current "$dest/other-vms.txt" - ||
+        fail 'cannot verify unchanged host boot and other VMs'
 }
 capture_native_policy() {
     local d name
@@ -503,12 +589,12 @@ capture_native_policy() {
     done
 }
 prepare_boot() (
-    local loaded=0
+    local loaded=0 seed_tmp
     trap 'if [[ $loaded == 1 && -d /sys/module/$MODULE ]]; then rmmod "$MODULE" || true; fi' EXIT
     [[ -f $BOOT_STATE/seed.conf ]] && return
     kernel_ok; profile_ok; artifact_ok; stopped; native_owners || fail 'clean native state required for boot enrollment'
     begin_boot
-    dmesg > "$BOOT_STATE/earliest-dmesg.txt"
+    kernel_log_tail "$BOOT_STATE/earliest-dmesg.txt"
     codec > "$BOOT_STATE/codec-before.json"
     native_idle > "$BOOT_STATE/native-engines.txt"
     capture_native_policy
@@ -530,10 +616,11 @@ prepare_boot() (
     fi
     local pin freq; pin=$(cat "$p/snapshot_seed_pin"); freq=$(cat "$p/snapshot_seed_freq")
     (( (pin & 0x80000000) && !(pin & ~0xb01ff1ff) && freq == 0x8010 )) || { rmmod "$MODULE"; loaded=0; fail 'invalid native seed'; return; }
-    printf 'PIN_VALUE=%s\nFREQ_VALUE=%s\n' "$pin" "$freq" > "$BOOT_STATE/seed.conf.tmp"
+    seed_tmp=$(mktemp "$BOOT_STATE/seed.conf.tmp.$$.XXXXXX")
+    printf 'PIN_VALUE=%s\nFREQ_VALUE=%s\n' "$pin" "$freq" > "$seed_tmp"
     rmmod "$MODULE"; loaded=0
     codec > "$BOOT_STATE/codec-after.json"
-    mv -T "$BOOT_STATE/seed.conf.tmp" "$BOOT_STATE/seed.conf"
+    mv -T "$seed_tmp" "$BOOT_STATE/seed.conf"
     : "$loaded"
 )
 module_unused() {
@@ -667,7 +754,7 @@ driver_update() (
         was_loaded=1
     fi
     dkms_candidate "$running"
-    stage=$(mktemp -d "$TMP_DIR/driver.XXXXXXXX")
+    stage=$(mktemp -d "$TMP_DIR/driver.$$.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
     trap 'exit 130' HUP INT TERM
     stage_dkms_module "$stage"
@@ -792,7 +879,7 @@ dkms_install() (
     [[ ! -e $link && ! -L $link && ! -e $destination && ! -L $destination &&
        ! -e $DKMS_ROOT/$version && ! -L $DKMS_ROOT/$version ]] ||
         fail "DKMS source already exists; inspect dkms-status before using dkms-remove $VMID $version"
-    record=$(mktemp -d "$TMP_DIR/dkms.XXXXXXXX")
+    record=$(mktemp -d "$TMP_DIR/dkms.$$.XXXXXXXX")
     trap 'archive_record dkms "$record"' EXIT
     source=$record/source
     install -d -m 0755 "$source" "$source/src/driver" "$source/packaging"
@@ -846,10 +933,13 @@ load_admin_config() {
 admin_main() (
     require_root
     [[ $# -ge 2 ]] || { echo 'usage: idisp-ctl ACTION CONFIG [ARG]' >&2; exit 2; }
-    local action=$1 arg=${3:-} adminfd
+    local action=$1 arg=${3:-} adminfd tmpfd
     load_admin_config "$2"
     case $action in
         dkms-install|prepare) init_dirs ;;
+    esac
+    case $action in
+        driver-update|dkms-install|re-enroll|prepare) use_tmp_dir ;;
     esac
     case $action in
         driver-update|dkms-install|dkms-remove|re-enroll|prepare|activate)
@@ -961,6 +1051,11 @@ runtime_main() {
     require_root
     [[ ${1:-} == --config && $# -ge 3 ]] || { echo 'usage: idisp-ctl --config FILE ACTION [ARG]' >&2; exit 2; }
     action=$3; arg=${4:-}
+    if [[ $action == cleanup-temporary ]]; then
+        load_config "$2" raw
+        cleanup_temporary
+        return
+    fi
     if [[ $action == expire-attempts ]]; then
         load_config "$2" raw
         prune_records attempt
@@ -972,7 +1067,6 @@ runtime_main() {
         live) live "$arg" ;;
         ready) stopped; native_owners ;;
         snapshot) snapshot "$arg" ;;
-        scope-check) scope_check "$arg" ;;
         health) health "$arg" ;;
         restore) restore_native ;;
         unlock-check) guard; if [[ $("$UTIL" identity "$PID_FILE") == '0 0' ]]; then native_owners; native_idle > /dev/null; codec > /dev/null; else live; fi ;;
@@ -980,8 +1074,12 @@ runtime_main() {
             guard; stopped; native_owners
             [[ $("$UTIL" stop-token "$VMID") == "$arg" ]] || exit 75
             read -r launcher_pid launcher_start < <("$UTIL" proc "$BASHPID")
-            jq -n --arg token "$arg" --argjson pid "$launcher_pid" --argjson start "$launcher_start" '{launcher_pid:$pid,launcher_start:$start,stop_token:$token}' > "$STATE_DIR/auto-attempt.json.tmp"
-            mv -T "$STATE_DIR/auto-attempt.json.tmp" "$STATE_DIR/auto-attempt.json"
+            local tmpfd attempt_tmp
+            use_tmp_dir
+            attempt_tmp=$(mktemp "$STATE_DIR/auto-attempt.json.tmp.$$.XXXXXX")
+            jq -n --arg token "$arg" --argjson pid "$launcher_pid" --argjson start "$launcher_start" '{launcher_pid:$pid,launcher_start:$start,stop_token:$token}' > "$attempt_tmp"
+            mv -T "$attempt_tmp" "$STATE_DIR/auto-attempt.json"
+            exec {tmpfd}<&-
             trap 'rm -f -- "$STATE_DIR/auto-attempt.json"' EXIT
             result=0; qm start "$VMID" || result=$?
             if (( result != 0 )) && [[ -f $STATE_DIR/auto-cancelled && $(cat "$STATE_DIR/auto-cancelled") == "$arg" ]]; then exit 75; fi
@@ -997,11 +1095,20 @@ hook_main() (
     load_config "$1"
     [[ $2 == "$VMID" ]] || exit 2
     [[ $3 =~ ^[a-z-]+$ ]] || fail 'invalid hook phase'
-    local phase=$3 run
-    run=$(mktemp -d "$TMP_DIR/hook.XXXXXXXX")
-    trap 'archive_record "hook-$phase" "$run"' EXIT
-    dmesg > "$run/dmesg-before.txt"
-    exec > >(tee -a "$run/hook.log") 2>&1
+    case $3 in
+        pre-start|post-start|post-stop) ;;
+        post-pci-prepare|pre-stop) return 0 ;;
+        *) printf 'idisp: advisory hook phase %s\n' "$3"; return 0 ;;
+    esac
+    local phase=$3 run logfd tmpfd
+    use_tmp_dir
+    run=$(mktemp -d "$TMP_DIR/hook.$$.XXXXXXXX")
+    trap 'if (( $? != 0 )); then kernel_log_tail "$run/dmesg.txt" || true; fi
+          archive_record "hook-$phase" "$run"' EXIT
+    # Open before starting tee, as a short hook can rename the directory first.
+    exec {logfd}>>"$run/hook.log"
+    exec > >(tee -a "/dev/fd/$logfd") 2>&1
+    exec {logfd}>&-
     case $3 in
         pre-start)
             auto_gate; guard
@@ -1011,15 +1118,11 @@ hook_main() (
             trap - ERR
             ;;
         post-start) live ;;
-        post-pci-prepare) : ;;
-        pre-stop) : ;;
         post-stop) restore_native > "$run/native-restore.txt" ;;
-        *) printf 'idisp: advisory hook phase %s\n' "$3" ;;
     esac
-    dmesg > "$run/dmesg-after.txt"
 
 )
-# Sourcing exposes functions for isolated tests and the optional scope monitor.
+# Sourcing exposes functions for isolated tests and offline migration.
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     mode=${1:-}; [[ $# -gt 0 ]] || exit 2; shift
     case $mode in

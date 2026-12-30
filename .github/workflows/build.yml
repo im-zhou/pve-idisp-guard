@@ -9,7 +9,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y build-essential libjson-c-dev jq
+      - run: sudo apt-get update && sudo apt-get install -y build-essential libjson-c-dev jq psmisc
       - run: make check
       - run: sudo make check-integration
       - run: bash scripts/check-public.sh

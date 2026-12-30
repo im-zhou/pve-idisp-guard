@@ -202,6 +202,10 @@ int main(int argc, char **argv)
     snprintf(log, sizeof(log), "%s/control.log", s.state);
     int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) { fprintf(stderr, "controller already running\n"); return 2; }
+    /* Only the controller writes state and trigger JSON. Sweep before the
+     * first write, while holding the same lock as recovery and unlock. */
+    if (!unlock && runtime_call(&s, "cleanup-temporary", NULL, log))
+        event_log(&s, "temporary-cleanup-failed", "startup", "Temporary file cleanup failed, see control.log");
     expire_attempts(&s, log);
     int loaded = policy_load(state_path, &p);
     if (loaded < 0) {

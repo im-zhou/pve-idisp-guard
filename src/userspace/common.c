@@ -136,7 +136,7 @@ int settings_load(const char *path, struct settings *s)
 #ifdef IDISP_TESTING
         TEXT("RUNTIME", runtime) TEXT("QMP_SOCKET", socket) TEXT("PID_FILE", pidfile)
 #endif
-        /* Hardware fields are checked by the control program's runtime gate. */
+        /* The CLI validates hardware fields. GATEWAY is accepted only for legacy configs. */
         if (!strcmp(line, "PROFILE") || !strcmp(line, "GPU_BDF") || !strcmp(line, "HDA_BDF") ||
             !strcmp(line, "STORAGE") || !strcmp(line, "GATEWAY")) continue;
         goto bad;
@@ -196,8 +196,9 @@ int atomic_json(const char *path, json_object *obj)
     const char *text = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PRETTY);
     int fd, dirfd, rc = -1;
     size_t size = strlen(text), done = 0;
-    if (snprintf(temp, sizeof(temp), "%s.tmp.%ld", path, (long)getpid()) >= (int)sizeof(temp)) return -1;
-    fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    /* A retained temporary file from a reused PID must not block startup. */
+    if (snprintf(temp, sizeof(temp), "%s.tmp.%ld.XXXXXX", path, (long)getpid()) >= (int)sizeof(temp)) return -1;
+    fd = mkostemp(temp, O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
     while (done < size) {
         ssize_t n = write(fd, text + done, size - done);

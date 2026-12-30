@@ -73,8 +73,8 @@ echo 'Offline migration checks passed'
         (.args|startswith("-cpu host "))' "$IDISP_HOME/api" >/dev/null
     [[ -L $IDISP_HOME/snippet && -x $STATE_DIR/hook.sh ]]
     grep -F " hook $(printf '%q' "$conf") " "$STATE_DIR/hook.sh" >/dev/null
-    dmesg() { echo fixture; }
     hook_main "$conf" 200 pre-stop
-    test -f "$SNAP_DIR"/hook-pre-stop/*/dmesg-after.txt
+    hook_main "$conf" 200 post-pci-prepare
+    [[ ! -e $SNAP_DIR/hook-pre-stop && ! -e $SNAP_DIR/hook-post-pci-prepare ]]
     echo 'Fresh enrollment and hook checks passed'
 )

@@ -10,9 +10,9 @@ load_config examples/adlp.conf raw
 init_dirs
 [[ $VM_DIR == "$IDISP_HOME/vm/200" && $QMP_SOCKET == "$STATE_DIR/idisp-qmp" && $HISTORY_KEEP == 3 ]]
 touch "$STATE_DIR/INHIBIT" "$STATE_DIR/recovery-state.json"
-for kind in scope baseline dkms hook-pre-start hook-post-stop monitor; do
+for kind in baseline dkms hook-pre-start hook-post-start hook-post-stop; do
     for n in {1..5}; do
-        work=$(mktemp -d "$TMP_DIR/test.XXXXXXXX")
+        work=$(mktemp -d "$TMP_DIR/test.$$.XXXXXXXX")
         echo "$n" > "$work/record"
         archive_record "$kind" "$work"
     done

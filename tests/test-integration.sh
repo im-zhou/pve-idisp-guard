@@ -34,10 +34,10 @@ b=$(dirname -- "$3")
 # argv: --config /case/config ACTION [ARG]
 b=$(dirname -- "$2")
 echo "$3" >> "$b/calls"
-if [[ $3 == expire-attempts && -e $b/TEST_HISTORY ]]; then
+if [[ ( $3 == expire-attempts || $3 == cleanup-temporary ) && -e $b/TEST_HISTORY ]]; then
     source "$FIXTURE_LIB"
     IDISP_HOME=$b
-    runtime_main --config "$b/production.conf" expire-attempts
+    runtime_main --config "$b/production.conf" "$3"
     exit 0
 fi
 if [[ $3 == live && -e $b/FAIL_LIVE ]]; then exit 1; fi
@@ -85,6 +85,7 @@ launch() {
     wait_for armed 1
 }
 setup normal
+echo GATEWAY=localhost >> "$case_dir/config"  # Older installations may still set this.
 for log in events.jsonl control.log; do
     truncate -s 4194304 "$case_dir/vm/9001/runtime/$log"
     for n in 1 2 3; do echo "$n" > "$case_dir/vm/9001/snapshots/$log.$n"; done
@@ -161,7 +162,14 @@ touch "$case_dir/TEST_HISTORY"
 echo VMID=9001 > "$case_dir/production.conf"
 history=$case_dir/vm/9001/snapshots/attempt
 for n in {1..4}; do mkdir "$history/123456789012345678$n-idABC123"; done
+tmp=$case_dir/vm/9001/tmp
+mkdir -p "$tmp/hook.99999999.ABC12345"
+touch "$case_dir/vm/9001/runtime/recovery-state.json.tmp.99999999"
 launch
+[[ ! -e $tmp/hook.99999999.ABC12345 && ! -e $case_dir/vm/9001/runtime/recovery-state.json.tmp.99999999 ]]
+mkdir "$tmp/driver.99999999.ABC12345"
+exec {busy}<"$tmp"
+flock -s "$busy"
 echo reset > "$case_dir/trigger"; wait_for starts 1; wait_for armed 2
 echo reset > "$case_dir/trigger"; wait_for starts 2; wait_for armed 3
 echo reset > "$case_dir/trigger"; wait_for phase locked; starts 2
@@ -169,6 +177,7 @@ echo reset > "$case_dir/trigger"; wait_for phase locked; starts 2
 history_done() { [[ $(find "$history" -mindepth 1 -maxdepth 1 -type d | wc -l) == 3 ]]; }
 wait_for history_done
 cleanup; controller=
+[[ $(grep -cx cleanup-temporary "$case_dir/calls") == 1 ]]
 [[ $(find "$history" -mindepth 1 -maxdepth 1 -type d | wc -l) == 3 ]]
 [[ $(find "$history" -name trigger.json | wc -l) == 3 ]]
 grep -Fxq 'VM 9001 | QMP SHUTDOWN reason=guest-reset guest=true' "$case_dir/controller.log"
@@ -180,8 +189,11 @@ jq -se 'all(.[]; .event == "SHUTDOWN" and .data.reason == "guest-reset" and .dat
     "$history"/*/trigger.json >/dev/null
 "$root/build/idisp-daemon-test" --config "$case_dir/config" > "$case_dir/restart.log" 2>&1 & controller=$!
 sleep 1; phase locked; starts 2; cleanup; controller=
+[[ -d $tmp/driver.99999999.ABC12345 ]]
+exec {busy}<&-
 "$root/build/idisp-daemon-test" --config "$case_dir/config" --unlock --reset-budget > "$case_dir/unlock.log"
 grep -Fxq 'VM 9001 | Recovery unlocked, restart count reset' "$case_dir/unlock.log"
+[[ $(grep -cx cleanup-temporary "$case_dir/calls") == 2 && -d $tmp/driver.99999999.ABC12345 ]]
 phase idle
 setup health-failure; touch "$case_dir/FAIL_HEALTH"; launch; echo reset > "$case_dir/trigger"; wait_for phase locked; starts 0; cleanup; controller=
 setup start-failure; touch "$case_dir/FAIL_START"; launch; echo reset > "$case_dir/trigger"; wait_for phase locked; starts 1; cleanup; controller=

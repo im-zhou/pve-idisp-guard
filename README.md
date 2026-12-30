@@ -80,3 +80,11 @@ VM 200 | Reset requested, waiting 5s (0/3 starts used in 600s)
 For VM 200, state and history are in `/opt/pve-idisp-guard/vm/200/`. Scripts can read `runtime/events.jsonl` there. Each QMP entry keeps the full event in its `message` field.
 
 `HISTORY_KEEP` defaults to three records per category and hook phase. Control and event logs rotate at 4 MiB.
+
+Boot preparation and recovery snapshots each keep up to the last 256 KiB of kernel messages. Hooks save kernel messages only on failure. The `pre-stop` and `post-pci-prepare` phases create no records.
+
+Recovery checks the host boot ID, configuration hashes and process identities of other VMs against `other-vms.txt`. It no longer checks host networking. Older configurations can omit `GATEWAY`, which is now ignored.
+
+On startup the service checks this VM's temporary work directories and unfinished state, event and seed files. If a hook, driver operation or configuration update holds the temporary directory lock, cleanup waits until the next service start. Files with a live owner PID or open handles are skipped. Legacy work directories and temporary files without a PID are eligible only if they predate the current host boot.
+
+Cleanup preserves published state and lock markers. If the check fails, startup continues and `runtime/control.log` contains the details.

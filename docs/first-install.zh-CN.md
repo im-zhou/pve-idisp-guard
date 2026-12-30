@@ -33,7 +33,7 @@ uname -r
 以下以 `7.0.14-32-pve` 为例，头文件包名中的内核版本须与 `uname -r` 输出一致
 
 ```bash
-apt install --no-install-recommends build-essential gcc-14 libjson-c-dev libelf-dev libssl-dev pahole jq dkms kmod psmisc iproute2 zstd xz-utils gzip proxmox-headers-7.0.14-32-pve
+apt install --no-install-recommends build-essential gcc-14 libjson-c-dev libelf-dev libssl-dev pahole jq dkms kmod psmisc zstd xz-utils gzip proxmox-headers-7.0.14-32-pve
 ```
 
 安装程序并创建 VM 配置，若配置已存在则停止，避免覆盖
