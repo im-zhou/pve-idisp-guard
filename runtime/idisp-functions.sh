@@ -138,6 +138,44 @@ vm_config_matches() {
     local old=$1 new=$2 policy=$3
     [[ -s $old && -s $new ]] || return 1
     LC_ALL=C awk -v policy="$policy" '
+        # Only these complete keys may also appear in a pending update.
+        # PVE still validates resource limits and guest configuration.
+        function flexible(k) {
+            return (k ~ /^(name|description|tags|protection|agent|keyboard|tablet|localtime|startdate)$/ ||
+                    k ~ /^(onboot|startup|autostart|migrate_speed|migrate_downtime|vmstatestorage)$/ ||
+                    k ~ /^(cores|sockets|smp|vcpus|affinity|cpulimit|cpuunits)$/ ||
+                    k ~ /^(memory|balloon|shares|allow-ksm)$/)
+        }
+        # Keep volume identity, I/O options, creation-qemu and guest UID.
+        # Strip only PVE bookkeeping fields, rejecting duplicate properties.
+        function stable_options(k, value,    fields,n,i,p,option,out,used) {
+            n = split(value, fields, ",")
+            for (i = 1; i <= n; i++) {
+                p = fields[i]
+                if (!length(p)) exit 1
+                if (k == "meta" || i > 1) {
+                    option = p
+                    sub(/=.*/, "", option)
+                    if (used[option]++) exit 1
+                    if (k == "meta") {
+                        if (p ~ /^(ctime|rtime)=[0-9]+$/) continue
+                    } else if (p ~ /^(backup|replicate)=[01]$/ ||
+                               p ~ /^size=[0-9]+(\.[0-9]+)?[KMGT]?$/) continue
+                }
+                out = out "," p
+            }
+            return out
+        }
+        # CPU and memory hotplug change topology. The remaining switches
+        # only control whether PVE may hotplug an independently checked device.
+        function hotplug_shape(value,    parts,n,i,enabled) {
+            if (value == "0" || value == "1") return ""
+            n = split(value, parts, ",")
+            for (i = 1; i <= n; i++) {
+                if (parts[i] !~ /^(network|disk|usb|cloudinit|cpu|memory)$/ || enabled[parts[i]]++) exit 1
+            }
+            return (enabled["cpu"] ? "cpu" : "") (enabled["memory"] ? "memory" : "")
+        }
         # Device definitions can follow boot. Normalize only after both files
         # have been read, keeping the order of all unchanged devices.
         function boot_order(f,    list, devices, n, i, dev, result) {
@@ -153,25 +191,54 @@ vm_config_matches() {
             }
             return result
         }
-        FNR == 1 { file++; history = 0 }
-        /^\[PENDING\]/ { exit 1 }
-        /^\[/ { history = 1 }
+        FNR == 1 { file++; history = pending = 0 }
+        toupper($0) ~ /^\[PENDING\]/ {
+            if ($0 != "[PENDING]" || policy != "runtime" || file != 2 || history || pending_seen++) exit 1
+            pending = 1; next
+        }
+        /^\[/ { history = 1; pending = 0 }
         history { snapshots[file] = snapshots[file] $0 "\n"; next }
-        /^#/ || /^[[:space:]]*$/ { next }
+        # PVE serializes a pending description as one or more comment
+        # lines, including a single "#" when clearing it.
+        /^#/ {
+            if (pending && !pending_description++) {
+                if (changed["description"]++) exit 1
+                pending_fields++
+            }
+            next
+        }
+        /^[[:space:]]*$/ { next }
         !/^[a-zA-Z0-9_-]+:/ { exit 1 }
         {
             key = substr($0, 1, index($0, ":") - 1)
+            value = substr($0, index($0, ":") + 1)
+            sub(/^[[:space:]]*/, "", value)
+            if (pending) {
+                if (!length(value) || changed[key]++) exit 1
+                if (key == "delete") {
+                    n = split(value, removed, ",")
+                    for (i = 1; i <= n; i++)
+                        if (!flexible(removed[i]) || changed[removed[i]]++) exit 1
+                } else if (!flexible(key)) exit 1
+                pending_fields++
+                next
+            }
             if (seen[file,key]++) exit 1
             if (key ~ /^(hostpci[0-9]+|args|hookscript|bios|machine)$/) {
                 if ($0 ~ /:[[:space:]]*$/) exit 1
             } else {
                 if (policy == "review") next
-                # PVE host boot scheduling does not change the guest boot order.
-                if (key ~ /^(name|description|cores|memory|agent|onboot|startup)$/) next
+                if (flexible(key) || key ~ /^unused[0-9]+$/) next
                 if (key == "boot") { boot[file] = $0; next }
                 if (key ~ /^(ide|sata|scsi)[0-9]+$/ && /,media=cdrom(,|$)/) {
                     cdrom[file,key] = 1
                     next
+                }
+                if (key == "hotplug" || key == "meta" || key ~ /^(ide|sata|scsi|virtio)[0-9]+$/) {
+                    if (!length(value)) exit 1
+                    normalized = (key == "hotplug" ? hotplug_shape(value) : stable_options(key, value))
+                    if (!length(normalized)) next
+                    $0 = key ":" normalized
                 }
             }
             if (file == 1) expected[key] = $0
@@ -181,6 +248,7 @@ vm_config_matches() {
             }
         }
         END {
+            if (pending_seen && !pending_fields) exit 1
             if (file != 2 || length(expected) || snapshots[1] != snapshots[2]) exit 1
             if (boot[1] != boot[2] && boot_order(1) != boot_order(2)) exit 1
             split("hostpci0 hostpci1 args hookscript", required)

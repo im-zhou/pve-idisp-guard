@@ -146,7 +146,24 @@ idisp-ctl unlock /etc/pve-idisp-guard/200.conf
 idisp-ctl unlock /etc/pve-idisp-guard/200.conf --reset-budget
 ```
 
-允许增删 IDE、SATA、SCSI 虚拟光驱及其对应的启动顺序条目（其他设备顺序须保持不变）、更换 ISO、调整名称、备注、cores、memory、agent、宿主开机调度（`onboot`、`startup`）和当前配置字段顺序。运行时不会自动改写基准。
+### 哪些 VM 配置变化可以直接生效
+
+守护程序按键比较当前配置，忽略字段顺序，不会自动改写基准。以下选项可增删或调整，也允许出现在 PVE 的 `[PENDING]` 中，包括普通的 `delete` 请求。
+
+| 类别 | 选项 |
+| --- | --- |
+| 标识与管理 | `name`、备注、`description`、`tags`、`protection`、`agent` |
+| 宿主调度与迁移参数 | `onboot`、`startup`、`autostart`、`migrate_speed`、`migrate_downtime`、`vmstatestorage` |
+| CPU 与内存 | `cores`、`sockets`、`smp`、`vcpus`、`affinity`、`cpulimit`、`cpuunits`、`memory`、`balloon`、`shares`、`allow-ksm` |
+| 输入和时钟 | `keyboard`、`tablet`、`localtime`、`startdate` |
+
+对已生效配置，还允许以下变化。
+
+- 增删 IDE、SATA、SCSI 光驱、更换 ISO，以及同步增删对应的启动项。其余启动设备顺序必须保持一致。
+- 调整未挂载的 `unusedN`、磁盘容量记录 `size`、`backup`、`replicate` 和 `meta` 的 `ctime`、`rtime`。卷标识、I/O 参数、`creation-qemu` 和 UID 仍需匹配。
+- 调整 `hotplug` 中的磁盘、网络、USB、Cloud-Init 开关，保留 CPU 和内存热插拔设置。实际设备定义仍按原规则检查。
+
+PVE 仍会校验参数、资源和配置锁。上述范围仅说明哪些变化不会触发本项目的配置漂移保护。未知选项、重复键、强制删除、其他待生效变更和快照差异仍会拦截。
 
 更新程序或重新登记配置后，已有锁定仍会保留。用 `idisp-ctl status` 检查 `locked` 和 `phase`。确认故障已排除后，按上面的步骤显式解锁。正在运行的 VM 应显示 `locked=false`、`phase=watch`，并在日志中出现新的 `armed` 事件。
 

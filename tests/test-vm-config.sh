@@ -71,6 +71,78 @@ vm_config_matches "$old" "$VM_CONFIG" runtime
     sed -i 's/^boot:.*/boot: cdn/' "$VM_CONFIG"
     reject runtime
 )
+(
+    old=$STATE_DIR/before-options
+    VM_CONFIG=$STATE_DIR/after-options
+    cp "$STATE_DIR/expected-vm.conf" "$old"
+    cat >> "$old" <<'CONF'
+boot: order=scsi0
+meta: creation-qemu=11.0,ctime=100,rtime=200,uid=guest-a
+scsi0: pool:vm-disk-0,iothread=1,size=32G
+net0: virtio,bridge=vmbr0
+usb0: host=1-1
+hotplug: usb
+CONF
+    sed 's/ctime=100,rtime=200/ctime=101,rtime=201/; s/iothread=1,size=32G/backup=0,iothread=1,replicate=0,size=64G/; s/hotplug: usb/hotplug: disk,network,usb/' "$old" > "$VM_CONFIG"
+    cat >> "$VM_CONFIG" <<'CONF'
+tags: laboratory;test
+protection: 1
+autostart: 0
+migrate_speed: 32
+migrate_downtime: 0.1
+vmstatestorage: local
+unused2: pool:detached
+cpulimit: 2
+cpuunits: 512
+affinity: 0-3
+sockets: 1
+vcpus: 2
+balloon: 1024
+shares: 1000
+allow-ksm: 0
+keyboard: en-us
+tablet: 1
+localtime: 1
+startdate: now
+CONF
+    vm_config_matches "$old" "$VM_CONFIG" runtime
+    vm_config_matches "$VM_CONFIG" "$old" runtime
+    cp "$VM_CONFIG" "$STATE_DIR/safe"
+    for change in 's/vm-disk-0/vm-disk-1/' 's/iothread=1/iothread=0/' 's/size=64G/size=64G,size=1G/' \
+                  's/backup=0/backup=0,snapshot=1/' 's/uid=guest-a/uid=guest-b/' 's/creation-qemu=11/creation-qemu=10/' \
+                  's/hotplug: disk/hotplug: memory,disk/' 's/bridge=vmbr0/bridge=vmbr1/' 's/host=1-1/host=1-2/'; do
+        sed "$change" "$STATE_DIR/safe" > "$VM_CONFIG"
+        reject runtime
+    done
+    for line in 'reboot: 0' 'freeze: 1' 'watchdog: i6300esb' 'vga: none' 'lock: backup' \
+                'template: 1' 'startup_extra: x' 'cpulimit: 3' 'unused2: duplicate' 'unknown: value'; do
+        { cat "$STATE_DIR/safe"; echo "$line"; } > "$VM_CONFIG"
+        reject runtime
+    done
+    # PVE writes the pending section before snapshots. Keep the latter opaque.
+    for note in '#' $'#description\n#second line'; do
+        { cat "$STATE_DIR/safe"; printf '\n[PENDING]\n%s\n' "$note"; } > "$VM_CONFIG"
+        vm_config_matches "$old" "$VM_CONFIG" runtime
+        reject review
+        echo 'delete: description' >> "$VM_CONFIG"
+        reject runtime
+    done
+    for pending in 'hostpci2: 00:03.0' 'delete: !tablet' 'delete: unknown' 'delete: tags,tags' \
+                   'hotplug: memory' 'lock: migrate' 'name:' $'cores: 1\n[PENDING]\ncores: 4'; do
+        { cat "$STATE_DIR/safe"; printf '\n[PENDING]\n%s\n' "$pending"; } > "$VM_CONFIG"
+        reject runtime
+    done
+    printf '\n[base]\ncores: 1\n' >> "$old"
+    { cat "$STATE_DIR/safe"; printf '\n[PENDING]\ncores: 4\ndelete: tags,tablet\n\n[base]\ncores: 1\n'; } > "$VM_CONFIG"
+    vm_config_matches "$old" "$VM_CONFIG" runtime
+    reject review
+    cp "$VM_CONFIG" "$STATE_DIR/queued"
+    for change in 's/^cores: 1$/cores: 3/' 's/tags,tablet/tags,hostpci0/' 's/tags,tablet/tags,!tablet/' \
+                  's/tags,tablet/tags,cores/' 's/^cores: 4$/args: -no-reboot/' 's/^cores: 4$/boot: order=net0/'; do
+        sed "$change" "$STATE_DIR/queued" > "$VM_CONFIG"
+        reject runtime
+    done
+)
 for key in args hostpci0 hostpci1 hookscript machine bios; do
     sed "/^$key:/s/$/x/" "$old" > "$VM_CONFIG"
     reject runtime

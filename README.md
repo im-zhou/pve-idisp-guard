@@ -176,7 +176,14 @@ idisp-ctl unlock /etc/pve-idisp-guard/200.conf
 idisp-ctl unlock /etc/pve-idisp-guard/200.conf --reset-budget
 ```
 
-The guard tolerates changes to IDE/SATA/SCSI CD-ROMs (including ISO swaps and matching boot order entries for added or removed drives), name, comments, description, cores, memory, agent, host startup scheduling (`onboot`, `startup`) and active key ordering. It never updates the baseline automatically.
+The guard compares active keys independent of order and leaves the baseline unchanged. The following keys may also appear in a PVE `[PENDING]` section, including ordinary deletion requests.
+
+- VM metadata and management include `name`, comments, `description`, `tags`, `protection` and `agent`.
+- Host scheduling and migration settings include `onboot`, `startup`, `autostart`, `migrate_speed`, `migrate_downtime` and `vmstatestorage`.
+- Resource settings include `cores`, `sockets`, `smp`, `vcpus`, `affinity`, `cpulimit`, `cpuunits`, `memory`, `balloon`, `shares` and `allow-ksm`.
+- Input and clock settings include `keyboard`, `tablet`, `localtime` and `startdate`.
+
+In the active section only, the guard also allows IDE/SATA/SCSI CD-ROM changes and corresponding boot entries for added or removed drives, `unusedN`, disk `size`, `backup` and `replicate`, numeric `meta` timestamps (`ctime`, `rtime`) and changes to disk, network, USB and Cloud-Init hotplug switches. Other boot devices retain their order. Volume identity, I/O settings, guest UID, creation QEMU version, CPU and memory hotplug, and passthrough definitions remain protected. Duplicate keys, forced deletions, other pending changes and snapshot differences fail the comparison. PVE still enforces its own configuration and resource checks.
 
 Updates and re-enrollment preserve existing locks. Check `locked` and `phase` with `idisp-ctl status`. After resolving the cause, explicitly unlock as shown above. For a running VM, verify `locked=false`, `phase=watch` and a fresh `armed` event.
 
