@@ -306,4 +306,5 @@ static int __init init(void)
 static void __exit cleanup(void){if(!strcmp(mode,"guard")){pci_unregister_driver(&driver);vfio_pci_core_cleanup();}}
 module_init(init);module_exit(cleanup);
 MODULE_LICENSE("GPL");
+MODULE_VERSION(IDISP_VERSION);
 MODULE_DESCRIPTION("Fixed ADL-P pair, private namespaced VFIO core, guarded real function resets");

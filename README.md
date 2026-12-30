@@ -4,7 +4,7 @@ pve-idisp-guard addresses display audio loss after an abrupt Windows VM restart 
 
 Typical triggers include an automatic restart after a Windows blue screen (BSOD), a forced reset (`qm reset`), or a hard stop (`qm stop`) followed by a manual start.
 
-[中文说明](README.zh-CN.md) · [Installation](docs/first-install.zh-CN.md) · [Example configuration](examples/adlp.conf) · [Validation](docs/validation.md)
+[中文说明](README.zh-CN.md) · [Installation](docs/first-install.zh-CN.md) · [Removal and cleanup](docs/uninstall.md) · [Example configuration](examples/adlp.conf) · [Validation](docs/validation.md)
 
 **Target** — Alder Lake-P GPU `8086:46a6` and HDA `8086:51c8` on pipe A / DDI A / DP-SST
 
@@ -21,7 +21,7 @@ DKMS is required. Validate other hardware and kernels separately.
 
 List commands with `idisp-ctl` or check usage with `idisp-ctl help unlock`. Neither requires root.
 
-Use a VMID or config path to manage the same VM.
+Replace VM 200 and driver version 0.6.2 with your own values. These two commands select the same VM.
 
 ```sh
 idisp-ctl status 200
@@ -35,6 +35,7 @@ Prefix numeric filenames with `./`. `activate` and `enable` require the default 
 | Command | Purpose |
 | --- | --- |
 | `idisp-ctl dkms-status 200` | Show DKMS status and driver selection |
+| `idisp-ctl dkms-remove 200 0.6.2` | Remove this version from all host kernels, including its managed source copy and symlink |
 | `journalctl -u pve-idisp-recover@200.service -n 50` | Show the last 50 log entries |
 | `idisp-ctl re-enroll 200` | Review changes with the VM stopped. Protected PCI, QEMU and hook settings must stay unchanged |
 | `idisp-ctl unlock 200` | Unlock after troubleshooting, keeping the restart count by default |
@@ -42,7 +43,9 @@ Prefix numeric filenames with `./`. `activate` and `enable` require the default 
 
 ### Driver updates
 
-Run `idisp-ctl dkms-install 200 "$PWD"` from the new source directory. By default, the driver takes effect on the next host boot.
+Run `idisp-ctl dkms-install 200 .` from the new source directory to upgrade without removing the old version first.
+
+The module takes its version from `VERSION`. Check the version installed for the running kernel with `modinfo -F version pve_idisp_live`. By default, the new driver takes effect on the next host boot.
 
 To switch now, stop the VM and confirm the controller is `idle` and unlocked. Keep the VM stopped on failure.
 
@@ -50,8 +53,10 @@ To switch now, stop the VM and confirm the controller is `idle` and unlocked. Ke
 idisp-ctl driver-update 200 --check && idisp-ctl driver-update 200
 ```
 
+See [Removal and cleanup](docs/uninstall.md) to remove one driver version or uninstall the project.
+
 ### State and logs
 
-Find state and history in `/opt/pve-idisp-guard/vm/<VMID>/`.
+For VM 200, state and history are in `/opt/pve-idisp-guard/vm/200/`.
 
 `HISTORY_KEEP` defaults to three records per category and hook phase. Control and event logs rotate at 4 MiB.

@@ -59,6 +59,7 @@ root_file_ok() {
 }
 dkms_roots() {
     DKMS_ROOT=/var/lib/dkms/pve-idisp-guard
+    DKMS_SOURCE_ROOT=/usr/src
     MODULES_ROOT=/lib/modules
 }
 trusted_tree() {
@@ -713,30 +714,84 @@ driver_update() (
     printf 'idisp: dkms-boot now uses %s. VM %s remains stopped.\n' "$src" "$VMID"
 )
 
+# DKMS can leave a progress timer running after it exits. Only the caller
+# should hold the VM and source locks during the transaction.
+dkms_transaction() (
+    exec 7<&-
+    if [[ -n ${adminfd:-} ]]; then exec {adminfd}<&-; fi
+    dkms "$@"
+)
+
 dkms_step() {
     local log=$1 rc
     shift
-    if dkms "$@" >> "$log" 2>&1; then return 0; else rc=$?; fi
+    if dkms_transaction "$@" >> "$log" 2>&1; then return 0; else rc=$?; fi
     tail -n 20 "$log" >&2
     printf 'idisp: dkms %s failed (exit %d). See %s/dkms\n' "$1" "$rc" "$SNAP_DIR" >&2
     return "$rc"
 }
 
+# Source registrations are shared by every VM on the host. Hold this lock
+# through the DKMS transaction, including cleanup after a successful remove.
+dkms_source_lock() {
+    command -v dkms >/dev/null || fail 'install the dkms package first'
+    [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || fail 'invalid DKMS version'
+    dkms_roots
+    mkdir -p -m 0755 "$IDISP_HOME/src"
+    trusted_tree "$IDISP_HOME/src" "$IDISP_HOME"
+    trusted_tree "$DKMS_SOURCE_ROOT" "$DKMS_SOURCE_ROOT"
+    exec 7<"$IDISP_HOME/src"; flock -n 7 || fail 'DKMS source registration busy'
+}
+
+dkms_remove() (
+    local version=$1 destination link registration
+    dkms_source_lock "$version"
+    destination=$IDISP_HOME/src/pve-idisp-guard-$version
+    link=$DKMS_SOURCE_ROOT/pve-idisp-guard-$version
+    registration=$DKMS_ROOT/$version
+
+    # Never treat a checkout, a redirected link or an unrelated directory
+    # as a source copy owned by dkms_install.
+    if [[ -L $link || -e $link ]]; then
+        [[ -L $link && $(readlink -- "$link") == "$destination" ]] ||
+            fail "unexpected DKMS source link: $link"
+    fi
+    if [[ -e $destination || -L $destination ]]; then
+        trusted_tree "$destination" "$IDISP_HOME"
+        root_file_ok "$destination/VERSION"
+        root_file_ok "$destination/dkms.conf"
+        [[ ! -e $destination/.git && ! -L $destination/.git &&
+           $(cat "$destination/VERSION") == "$version" ]] &&
+            grep -Fxq 'PACKAGE_NAME="pve-idisp-guard"' "$destination/dkms.conf" &&
+            grep -Fxq "PACKAGE_VERSION=\"$version\"" "$destination/dkms.conf" ||
+            fail "unexpected DKMS source: $destination"
+        if mountpoint -q -- "$destination"; then fail "mounted DKMS source: $destination"; fi
+    fi
+
+    # Older releases kept both paths even after unregistering the version.
+    if [[ -e $registration || -L $registration ]]; then
+        dkms_transaction remove -m pve-idisp-guard -v "$version" --all || exit $?
+        [[ ! -e $registration && ! -L $registration ]] || fail 'DKMS registration still exists'
+    elif [[ ! -L $link && ! -d $destination ]]; then
+        fail "no DKMS registration or managed source for $version"
+    fi
+    if [[ -L $link ]]; then unlink -- "$link"; fi
+    if [[ -d $destination ]]; then rm -rf --one-file-system -- "$destination"; fi
+    printf 'Removed pve-idisp-guard %s and its DKMS source. Boot cache retained.\n' "$version"
+)
+
 dkms_install() (
     local source_root version destination record path link source
-    command -v dkms >/dev/null || fail 'install the dkms package first'
     kernel_ok; profile_ok
     [[ -d $1 ]] || fail 'source root required'
     source_root=$(readlink -f -- "$1")
     version=$(cat "$source_root/VERSION")
-    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || fail 'invalid source version'
+    dkms_source_lock "$version"
     destination=$IDISP_HOME/src/pve-idisp-guard-$version
-    link=/usr/src/pve-idisp-guard-$version
-    mkdir -p -m 0755 "$IDISP_HOME/src"
-    trusted_tree "$IDISP_HOME/src" "$IDISP_HOME"
-    exec 7<"$IDISP_HOME/src"; flock -n 7 || fail 'DKMS source registration busy'
-    [[ ! -e $link && ! -L $link && ! -e $destination && ! -L $destination ]] ||
-        fail 'DKMS source already exists; use a new version or inspect the existing registration'
+    link=$DKMS_SOURCE_ROOT/pve-idisp-guard-$version
+    [[ ! -e $link && ! -L $link && ! -e $destination && ! -L $destination &&
+       ! -e $DKMS_ROOT/$version && ! -L $DKMS_ROOT/$version ]] ||
+        fail "DKMS source already exists; inspect dkms-status before using dkms-remove $VMID $version"
     record=$(mktemp -d "$TMP_DIR/dkms.XXXXXXXX")
     trap 'archive_record dkms "$record"' EXIT
     source=$record/source
@@ -761,6 +816,8 @@ dkms_install() (
         depmod -a "$RUNNING_KERNEL" >> "$record/dkms.log" 2>&1
     fi
     dkms_candidate "$RUNNING_KERNEL"
+    [[ $(modinfo -F version "$MODULE_FILE") == "$version" ]] ||
+        fail "installed module version does not match $version"
     dkms status -m pve-idisp-guard | tee "$record/status.txt"
     printf 'Verified DKMS installation. Logs: %s/dkms\n' "$SNAP_DIR"
 )
@@ -827,10 +884,8 @@ admin_main() (
             modinfo -k "$RUNNING_KERNEL" -n "$MODULE" || true
             ;;
         dkms-remove)
-            command -v dkms >/dev/null || fail 'dkms is not installed'
-            [[ $arg =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || fail 'DKMS version required'
-            dkms remove -m pve-idisp-guard -v "$arg" --all
-            printf 'DKMS version removed. Source and boot cache retained.\n'
+            [[ $# == 3 ]] || fail 'usage: idisp-ctl dkms-remove CONFIG VERSION'
+            dkms_remove "$arg"
             ;;
         check)
             kernel_ok; profile_ok

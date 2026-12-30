@@ -4,7 +4,7 @@
 
 典型场景包括 Windows 蓝屏后自动重启、直接重置虚拟机（`qm reset`）和强制停止（`qm stop`）后重新开机
 
-[English](README.md) · [安装](docs/first-install.zh-CN.md) · [配置模板](examples/adlp.conf) · [测试范围](docs/validation.md)
+[English](README.md) · [安装](docs/first-install.zh-CN.md) · [卸载与清理](docs/uninstall.zh-CN.md) · [配置模板](examples/adlp.conf) · [测试范围](docs/validation.md)
 
 **适用范围**　Alder Lake-P 核显 `8086:46a6`、HDA `8086:51c8`，pipe A / DDI A / DP-SST
 
@@ -21,7 +21,7 @@
 
 用 `idisp-ctl` 查看命令列表，`idisp-ctl help unlock` 查看用法，均无需 root
 
-管理命令可用 VMID 或配置路径，以下写法等效
+示例使用 VM 200 和驱动版本 0.6.2，请按实际情况替换，以下两种配置写法等效
 
 ```sh
 idisp-ctl status 200
@@ -35,6 +35,7 @@ VMID 为 100–999999 的整数，不能有前导零，须与配置一致
 | 命令 | 用途 |
 | --- | --- |
 | `idisp-ctl dkms-status 200` | 查看 DKMS 状态和所选驱动 |
+| `idisp-ctl dkms-remove 200 0.6.2` | 从宿主机所有内核卸载指定版本，清理对应的源码副本和软链接 |
 | `journalctl -u pve-idisp-recover@200.service -n 50` | 查看最近 50 条服务日志 |
 | `idisp-ctl re-enroll 200` | 停机后确认配置变更，受保护的直通、QEMU 参数和 hook 不可改 |
 | `idisp-ctl unlock 200` | 排障后解锁，默认保留重启计数 |
@@ -42,7 +43,9 @@ VMID 为 100–999999 的整数，不能有前导零，须与配置一致
 
 ### 更新驱动
 
-在新版本源码目录执行 `idisp-ctl dkms-install 200 "$PWD"`，新驱动默认在宿主机下次启动时生效
+在新版本源码目录执行 `idisp-ctl dkms-install 200 .` 即可升级，无需先卸载旧版
+
+模块版本取自 `VERSION`，用 `modinfo -F version pve_idisp_live` 查看当前内核已安装的版本，新驱动默认在宿主机下次启动时生效
 
 如需立即切换，先关闭虚拟机并确认控制器处于 `idle` 且未锁定，切换失败时保持停机
 
@@ -50,8 +53,10 @@ VMID 为 100–999999 的整数，不能有前导零，须与配置一致
 idisp-ctl driver-update 200 --check && idisp-ctl driver-update 200
 ```
 
+卸载指定版本或移除整套程序，见[卸载与清理](docs/uninstall.zh-CN.md)
+
 ### 状态与日志
 
-状态和历史记录位于 `/opt/pve-idisp-guard/vm/<VMID>/`
+VM 200 的状态和历史记录位于 `/opt/pve-idisp-guard/vm/200/`
 
 每类记录和每个 hook 阶段默认保留 3 份（`HISTORY_KEEP`），控制日志和事件日志按 4 MiB 轮转

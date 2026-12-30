@@ -112,9 +112,9 @@ static const struct admin_action actions[] = {
     {"disable",       "CONFIG",                 "Stop and disable the recovery service."},
     {"inhibit",       "CONFIG",                 "Suspend recovery until unlocked."},
     {"unlock",        "CONFIG [--reset-budget]", "Unlock recovery. Keep the budget by default."},
-    {"dkms-install",  "CONFIG SOURCE_ROOT",     "Build and install the driver from source."},
+    {"dkms-install",  "CONFIG SOURCE_ROOT",     "Install or upgrade the driver from source."},
     {"dkms-status",   "CONFIG",                 "Show DKMS status and the selected module."},
-    {"dkms-remove",   "CONFIG VERSION",         "Remove a DKMS version from all kernels."},
+    {"dkms-remove",   "CONFIG VERSION",         "Remove from all kernels and delete source."},
     {"driver-update", "CONFIG [--check]",       "Check or update the driver for this boot."},
 };
 

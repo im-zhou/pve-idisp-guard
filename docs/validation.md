@@ -1,5 +1,19 @@
 # Validation
 
+## 0.6.2
+
+These checks ran in an isolated x86_64 Linux guest with GCC 14, DKMS 3.2.2 and Proxmox `7.0.14-37-pve` headers.
+
+| Check | Coverage |
+| --- | --- |
+| Driver upgrade | Module version reported by `modinfo` and preservation of the current boot cache |
+| Driver removal | Removal of the selected version, cleanup of its source and symlink, and same-version reinstallation |
+| `make check` | Version checks, removal safeguards, checkout protection and isolation across versions |
+| `make check-integration` | QMP recovery and PVE reboot fixtures, cancellation, rate limits and fault handling |
+| Installation and documentation | Staged installation, CLI dispatch, Bash completion and VM configuration restoration with and without pre-existing QEMU arguments and hooks |
+
+The driver test supplied the target kernel release and skipped hardware checks. The removal guide was checked with simulated PVE commands. Live PCI handoff, host reboot and removal on a production host remain untested.
+
 ## 0.6.1
 
 The control changes passed the following checks in an isolated x86_64 Linux guest with GCC 14 and Bash 5.2.

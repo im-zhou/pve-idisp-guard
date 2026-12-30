@@ -39,6 +39,7 @@ check: userspace build/test-policy build/test-tasks build/idisp-ctl-test
 	bash tests/test-history.sh
 	bash tests/test-migration.sh
 	bash tests/test-dkms.sh
+	bash tests/test-dkms-source.sh
 build/idisp-daemon-test: $(COMMON) $(USER)/daemon.c $(USER)/guard.h | build
 	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) -DIDISP_TESTING $(COMMON) $(USER)/daemon.c $(LDFLAGS) $(JSON_C_LIBS) -o $@
 build/qmp-fixture: tests/qmp-fixture.c | build

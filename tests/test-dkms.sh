@@ -21,6 +21,7 @@ source "$base/dkms.conf"
 [[ ! ${BUILD_EXCLUSIVE_KERNEL+x} && ! ${BUILD_EXCLUSIVE_KERNEL_MIN+x} && ! ${BUILD_EXCLUSIVE_KERNEL_MAX+x} ]]
 mkdir "$base/packaging"
 cp packaging/dkms.mk "$base/packaging/"
+cp VERSION "$base/"
 cat > "$base/headers/Makefile" <<'MAKE'
 modules:
 	@test -z "$(FAIL_BUILD)" || { echo "fixture Kbuild error" >&2; exit 2; }
@@ -28,8 +29,12 @@ modules:
 MAKE
 cat > "$base/bin/modinfo" <<'SH'
 #!/bin/bash
-[[ $1 == -F && $2 == vermagic && -s $3 ]] || exit 3
-echo "${MAGIC:-$k} SMP"
+[[ $1 == -F && -s $3 ]] || exit 3
+case $2 in
+    vermagic) echo "${MAGIC:-$k} SMP" ;;
+    version) echo "${MODULE_VERSION-$TEST_VERSION}" ;;
+    *) exit 3 ;;
+esac
 SH
 cat > "$base/bin/nm" <<'SH'
 #!/bin/bash
@@ -42,6 +47,10 @@ if FAIL_BUILD=yes build > "$base/fail.log" 2>&1; then exit 1; fi
 grep -q 'fixture Kbuild error' "$base/fail.log"
 if MAGIC=wrong build > "$base/mismatch.log" 2>&1; then exit 1; fi
 grep -q 'vermagic' "$base/mismatch.log"
+for bad in '' 0.0.0; do
+    if MODULE_VERSION=$bad build > "$base/version.log" 2>&1; then exit 1; fi
+    grep -q 'Module version does not match' "$base/version.log"
+done
 if IMPORT=vfio_pci_core_init_dev build > "$base/import.log" 2>&1; then exit 1; fi
 grep -q 'Unexpected shared VFIO' "$base/import.log"
 cat > "$base/config" <<CONFIG
