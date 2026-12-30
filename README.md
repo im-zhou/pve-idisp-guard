@@ -131,6 +131,8 @@ The hook checks the selected module and captures a fresh native seed before the 
 
 Userspace programs are installed through `make install`. Optional [DKMS integration](docs/dkms.zh-CN.md) attempts a build on x86_64 with matching headers for the target kernel, without a kernel version allowlist. Kbuild errors, a vermagic mismatch or unexpected shared VFIO PCI imports fail the build. Upgrading an existing deployment requires installing userspace and registering the new source version with `dkms-install`. Neither Git checkout nor apt upgrades refresh the registered source.
 
+When the new DKMS module is already installed for the **running kernel**, stop the VM and check that the selection is `dkms-boot`. Run `idisp-ctl driver-update CONFIG --check` before `idisp-ctl driver-update CONFIG` to reload only the private guard and refresh this boot's copy. The command leaves the VM stopped. See the [update and rollback procedure](docs/dkms.zh-CN.md#在当前内核切换私有模块).
+
 After the base installation and VM enrollment, optional DKMS registration is:
 
 ```sh

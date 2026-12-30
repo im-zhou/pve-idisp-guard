@@ -105,6 +105,8 @@ qm start 200
 
 已有部署请按[版本升级步骤](docs/dkms.zh-CN.md#升级已有部署)安装用户态文件并登记新版源码。仅拉取 Git 或升级 APT 包不会更新已登记的 DKMS 源码。
 
+如果**当前运行内核**已装好新版 DKMS 模块，且选择来源是 `dkms-boot`，可在目标 VM 停止后先运行 `idisp-ctl driver-update CONFIG --check`，再用 `idisp-ctl driver-update CONFIG` 切换本次开机的私有模块。宿主机无需重启，VM 保持停止。详见[更新与回退步骤](docs/dkms.zh-CN.md#在当前内核切换私有模块)。
+
 基础安装完成后，可选 DKMS 登记方式如下：
 
 ```sh

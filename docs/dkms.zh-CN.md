@@ -62,6 +62,38 @@ idisp-ctl status "$conf"
 
 从 rc4 升级后，同一内核可能同时显示 rc4 为 `built`、rc6 为 `installed`。检查活动安装版本即可。当前内核仍可使用原批准对象。没有验证其他内核的可用性之前请保留旧版本，详见[模块选择顺序](kernel-selection.zh-CN.md)。
 
+## 在当前内核切换私有模块
+
+适用于当前运行内核已装好新 DKMS 模块，`kernel-status` 仍显示 `dkms-boot` 的情况。只更换本次开机的模块副本，无需重启宿主机。若要切换到另一个 PVE 内核，仍需安排引导新内核。固定配置、批准对象和首次启动前的 `dkms-installed` 均不适用。
+
+如果本次只更新控制工具，在源码目录以 root 执行以下命令。它们更新 `idisp-ctl` 和 `idisp-functions.sh`，保留守护进程、服务配置和 DKMS 登记。请勿重复执行同版本的 `dkms-install`。
+
+```bash
+make check CC=gcc-14 && make install-control CC=gcc-14
+idisp-ctl --help | grep driver-update
+```
+
+先正常关闭目标 VM，等待设备回到原生驱动，恢复状态为 `idle` 且未锁定。确认没有其他维护任务，再执行预检。
+
+```bash
+conf=/etc/pve-idisp-guard/102.conf
+idisp-ctl kernel-status "$conf"
+idisp-ctl driver-update "$conf" --check
+```
+
+预检会在当前启动目录临时解压并校验候选模块，检测文件系统与 GNU `mv --exchange --no-copy` 能力，退出时清理临时副本。它不会卸载、加载模块或替换当前选择。核对目标 SHA256 和 srcversion 后执行切换。
+
+```bash
+idisp-ctl driver-update "$conf" &&
+    idisp-ctl kernel-status "$conf" &&
+    cat /sys/module/pve_idisp_live/srcversion &&
+    modinfo -F srcversion pve_idisp_live
+```
+
+命令会再次检查条件，持有 PVE 的 VM 配置锁，只重载未被引用、没有绑定设备的 `pve_idisp_live`。它复用本次开机的显示参数，确认新模块处于 guard 模式、计数器为零、原生设备正常后，才原子交换副本。相同哈希会跳过重载。成功后选择来源仍为 `dkms-boot`，上面两个 srcversion 应一致。确认输出正确后再手动启动 VM。
+
+切换出错时命令会尝试恢复原状态。若提示 `recovery incomplete`，保持 VM 停止，检查报错所列目录及内核日志。成功切换后也可在本次开机内、VM 停止且满足同样检查时执行 `idisp-ctl driver-update "$conf" --rollback`，恢复上次副本。该操作保留磁盘上的 DKMS 安装，下次开机重新按[选择顺序](kernel-selection.zh-CN.md)解析。单独的 `idisp-ctl rollback` 用于撤销 VM 部署，切勿混用。
+
 ## APT 升级后、切换内核前
 
 `apt update` 只刷新索引。完成内核包升级后，按**新安装的完整内核版本**检查，不能只看当前的 `uname -r`。以下版本仅为示例。

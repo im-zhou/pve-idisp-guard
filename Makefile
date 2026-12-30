@@ -11,7 +11,7 @@ COMMON = $(USER)/common.c $(USER)/qmp.c $(USER)/policy.c
 PREFIX ?= /usr
 DESTDIR ?=
 CONTROL_PATHS = -DIDISP_FUNCTIONS_PATH='"$(PREFIX)/libexec/pve-idisp-guard/idisp-functions.sh"' -DIDISP_CTL_PATH='"$(PREFIX)/sbin/idisp-ctl"' -DIDISP_DAEMON_PATH='"$(PREFIX)/libexec/pve-idisp-guard/idisp-daemon"'
-.PHONY: all userspace modules check check-integration install clean dist
+.PHONY: all userspace modules check check-integration install install-control clean dist
 all: userspace
 userspace: build/idisp-daemon build/idisp-ctl
 build:
@@ -43,12 +43,21 @@ check-integration: build/idisp-daemon-test build/qmp-fixture
 	bash tests/test-integration.sh
 modules:
 	bash scripts/build-modules.sh
-install: userspace
-	install -d $(DESTDIR)$(PREFIX)/libexec/pve-idisp-guard $(DESTDIR)$(PREFIX)/sbin $(DESTDIR)$(PREFIX)/lib/systemd/system
+install: userspace install-control
+	install -d $(DESTDIR)$(PREFIX)/lib/systemd/system
 	install -m 0755 build/idisp-daemon $(DESTDIR)$(PREFIX)/libexec/pve-idisp-guard/
-	install -m 0644 runtime/idisp-functions.sh $(DESTDIR)$(PREFIX)/libexec/pve-idisp-guard/
-	install -m 0755 build/idisp-ctl $(DESTDIR)$(PREFIX)/sbin/
 	install -m 0644 packaging/pve-idisp-recover@.service $(DESTDIR)$(PREFIX)/lib/systemd/system/
+# Publish the backwards-compatible script before exposing the new CLI.
+install-control: build/idisp-ctl
+	install -d $(DESTDIR)$(PREFIX)/libexec/pve-idisp-guard $(DESTDIR)$(PREFIX)/sbin
+	@set -eu; \
+		script=; ctl=$$(mktemp "$(DESTDIR)$(PREFIX)/sbin/.idisp-ctl.XXXXXXXX"); \
+		trap 'rm -f -- "$$ctl" "$$script"' EXIT; \
+		script=$$(mktemp "$(DESTDIR)$(PREFIX)/libexec/pve-idisp-guard/.idisp-functions.XXXXXXXX"); \
+		install -m 0755 build/idisp-ctl "$$ctl"; \
+		install -m 0644 runtime/idisp-functions.sh "$$script"; \
+		mv -fT "$$script" "$(DESTDIR)$(PREFIX)/libexec/pve-idisp-guard/idisp-functions.sh"; \
+		mv -fT "$$ctl" "$(DESTDIR)$(PREFIX)/sbin/idisp-ctl"
 dist:
 	bash scripts/package.sh
 clean:

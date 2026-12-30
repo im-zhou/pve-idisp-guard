@@ -87,6 +87,7 @@ modinfo() {
     case "$1 $2" in
         "-k $k") echo "${LOCATION:-$base/modules/$k/updates/dkms/pve_idisp_live.ko}" ;;
         '-F name') echo "${MODNAME:-pve_idisp_live}" ;;
+        '-F srcversion') sha256sum "$3" | cut -c1-24 ;;
         '-F vermagic') echo "${MAGIC:-$k} SMP modversions" ;;
         '-p '*) printf '%s:\n' mode confirm pin_value freq_value snapshot_sample snapshot_render_path
             if [[ ! ${NO_FAULT_PARAM:-} ]]; then echo 'faulted:'; fi ;;
@@ -94,6 +95,15 @@ modinfo() {
     esac
 }
 case $1 in
+    seed-live)
+        source tests/driver-update-fixture.sh
+        load_config "$base/config"
+        driver_paths
+        load_module "$sys" ;;
+    update)
+        shift
+        source tests/driver-update-fixture.sh
+        admin_main driver-update "$base/config" "$@" ;;
     failure) dkms_step "$base/registration.log" build; dkms_step "$base/registration.log" install ;;
     status) admin_main kernel-status "$base/config" ;;
     auto) admin_main kernel-auto "$base/config" ;;
@@ -119,7 +129,7 @@ case $1 in
     *) exit 2 ;;
 esac
 FIXTURE
-run() { bash -e "$base/fixture.sh" "$1"; }
+run() { bash -e "$base/fixture.sh" "$@"; }
 checks=0
 reject() {
     if run status > "$base/refusal.log" 2>&1; then echo "unexpected DKMS selection: $1" >&2; exit 1; fi
@@ -171,6 +181,8 @@ echo 'tamper' >> "$cache/$module"; reject damaged-cache
 cp "$base/original" "$cache/$module"
 cp "$base/original" "$installed/$module"
 
+source tests/test-driver-update.sh
+
 # A real approval always wins over both DKMS sources. A malformed record
 # must never trigger fallback even if a fully usable DKMS copy is present.
 directory=$base/state/kernels/$k
@@ -183,5 +195,6 @@ cp "$base/approved" "$directory/modules/$hash.ko"
 jq -n --arg k "$k" --arg h "$hash" '{schema:1,kernel:$k,sha256:$h,approval:"operator",
     profile:"adlp-46a6-51c8",module:"pve_idisp_live.ko"}' > "$directory/approved.json"
 STATUS=broken run approved
+refuse_update 'found approved'
 echo tamper >> "$directory/modules/$hash.ko"; reject altered-approval
 echo "DKMS checks passed: new kernel series, build failures, automatic selection, boot copy, approval priority, $checks refusals"
