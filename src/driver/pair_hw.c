@@ -83,10 +83,11 @@ int pair_hw_prepare(bool closing)
     bool gl=false,hl=false,saved=false,cg_saved=false,reset_hold=false;
     u16 gc=0,hc=0,gcap;
     u32 value,lctl,pw,cg=0,pipe,external;
+    u32 log_freq,log_pin,log_pw,log_gctl;
     unsigned int i,idx,streams;
     int ret=-ENODEV;
     bool prior_prepared=prepared;
-    prepared=false;
+    prepared=false;phase=0;
     gpu=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(2,0));
     hda=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(31,3));
     if(!gpu || !hda || gpu->vendor!=0x8086 || gpu->device!=0x46a6 ||
@@ -106,8 +107,10 @@ int pair_hw_prepare(bool closing)
     phase=2;
     pw_original=readl(g+PW2);pin_original=readl(g+PIN);gctl_original=readl(h+8);
     lctl=readl(h+0xc84);
-    pr_info("before GCTL=%08x LCTL1=%08x PW2=%08x PIN=%08x FREQ=%08x\n",
-        gctl_original,lctl,pw_original,pin_original,readl(g+FREQ));
+    /* Keep the existing MMIO readbacks independent of dynamic debug. */
+    log_freq=readl(g+FREQ);
+    pr_debug("before GCTL=%08x LCTL1=%08x PW2=%08x PIN=%08x FREQ=%08x\n",
+        gctl_original,lctl,pw_original,pin_original,log_freq);
     /* Subsequent VFIO resets keep HDA in the already verified reset hold.
      * Register reads below are defaults where CRST=0, not live link state.
      * No guest MMIO/DMA is permitted by this test driver.
@@ -116,7 +119,7 @@ int pair_hw_prepare(bool closing)
        !(pw_original&(REQ_MASK|STATE_MASK)) && !(pin_original&BIT(31)) &&
        (pin_original&~0xb01ff1ffU)==0 && readl(g+FREQ)==0x8010 && caps_ok(h)){
         prepared=true;ret=0;
-        pr_info("reuse verified reset hold: no new power/link transition\n");
+        pr_debug("reuse verified reset hold: no new power/link transition\n");
         goto out;
     }
     reset_hold=closing && gctl_original==0 && lctl==0x00010004;
@@ -138,7 +141,7 @@ int pair_hw_prepare(bool closing)
         idx=i+5;
         if(!(pw_original&STATE(idx)))continue;
         pipe=readl(g+0x70008+i*0x1000);
-        pr_info("pipe%u CONF=%08x\n",i,pipe);
+        pr_debug("pipe%u CONF=%08x\n",i,pipe);
         if((pipe&BIT(31)) && !(i==0 && active_a_audio_quiet)){ret=-EBUSY;goto out;}
     }
     if(!(readl(g+0x41000)&BIT(31))){ret=-EBUSY;goto out;}
@@ -152,7 +155,7 @@ int pair_hw_prepare(bool closing)
         }
         writel(readl(g+PW2)&~REQ(idx),g+PW2);readl(g+PW2);
         ret=readl_poll_timeout(g+PW2,value,!(value&STATE(idx)),50,20000);
-        pr_info("power well idx=%u disabled ret=%d PW2=%08x\n",idx,ret,value);
+        pr_debug("power well idx=%u disabled ret=%d PW2=%08x\n",idx,ret,value);
         if(ret)goto repair;
     }
     phase=5;
@@ -176,15 +179,18 @@ int pair_hw_prepare(bool closing)
            (readl(g+PIN)&BIT(31)) || readl(g+FREQ)!=0x8010){ret=-EIO;goto repair;}
         lctl_reset_readback=readl(h+0xc84);
         phase=7;prepared=true;ret=0;close_reset_holds++;
-        pr_info("close retained existing CRST=0 hold: PW2=%08x PIN=%08x FREQ=%08x\n",readl(g+PW2),readl(g+PIN),readl(g+FREQ));
+        log_freq=readl(g+FREQ);log_pin=readl(g+PIN);log_pw=readl(g+PW2);
+        pr_debug("close retained existing CRST=0 hold: PW2=%08x PIN=%08x FREQ=%08x\n",
+                 log_pw,log_pin,log_freq);
         goto out;
     }
     /* Intel 710279 section 5.2.6: after CRST=0, non-GCTL HDA reads are
      * reset defaults and writes are ignored. Verify ACTUAL SPA/CPA now.
      */
     lctl_before_crst=readl(h+0xc84);
-    pr_info("actual before CRST GCTL=%08x LCTL1=%08x PW2=%08x PIN=%08x\n",
-        readl(h+8),lctl_before_crst,readl(g+PW2),readl(g+PIN));
+    log_pin=readl(g+PIN);log_pw=readl(g+PW2);log_gctl=readl(h+8);
+    pr_debug("actual before CRST GCTL=%08x LCTL1=%08x PW2=%08x PIN=%08x\n",
+        log_gctl,lctl_before_crst,log_pw,log_pin);
     if(lctl_before_crst!=4 || (readl(g+PW2)&(REQ_MASK|STATE_MASK)) ||
        (readl(g+PIN)&BIT(31))){ret=-EIO;goto repair;}
     phase=6;
@@ -194,15 +200,20 @@ int pair_hw_prepare(bool closing)
     usleep_range(500,1000);
     lctl_reset_readback=readl(h+0xc84);
     pw=readl(g+PW2);
-    pr_info("prepared GCTL=%08x LCTL1_RESET_DEFAULT=%08x PW2=%08x PIN=%08x\n",
-        readl(h+8),lctl_reset_readback,pw,readl(g+PIN));
+    log_pin=readl(g+PIN);log_gctl=readl(h+8);
+    pr_debug("prepared GCTL=%08x LCTL1_RESET_DEFAULT=%08x PW2=%08x PIN=%08x\n",
+        log_gctl,lctl_reset_readback,pw,log_pin);
     if((pw&(REQ_MASK|STATE_MASK)) || lctl_reset_readback!=0x00010004 ||
        (readl(g+PIN)&BIT(31)) || (readl(h+8)&1)){ret=-EIO;goto repair;}
     phase=7;prepared=true;ret=0;goto out;
 repair:
     rollback_result=restore(g,h);
-    pr_info("internal request/pin/CRST restore=%d after phase=%u error=%d\n",rollback_result,phase,ret);
+    pr_err("prepare failed phase=%u rc=%d rollback=%d\n", phase, ret, rollback_result);
+    goto release;
 out:
+    if (ret)
+        pr_err("prepare failed phase=%u closing=%d rc=%d\n", phase, closing, ret);
+release:
     if(cg_saved)pci_write_config_dword(hda,0x48,cg);
     if(g)pci_iounmap(gpu,g);
     if(h)pci_iounmap(hda,h);
@@ -226,7 +237,7 @@ int pair_hw_restore_audio(u32 pin,u32 freq,bool gpu_locked,bool keep_live)
     void __iomem *g=NULL,*h=NULL;
     bool gl=false,hl=false,saved=false,hsaved=false;
     u16 command=0,hcommand=0;
-    u32 value;
+    u32 value,log_freq,log_pw;
     int ret=-ENODEV;
     if(!prepared)return -EIO;
     gpu=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(2,0));
@@ -250,9 +261,12 @@ int pair_hw_restore_audio(u32 pin,u32 freq,bool gpu_locked,bool keep_live)
     writel((readl(g+PIN)&~0xb01ff1ffU)|(pin&0x301ff1ffU),g+PIN);
     value=readl(g+PIN);
     ret=(readl(g+FREQ)==freq && (value&0xb01ff1ffU)==(pin&0x301ff1ffU))?0:-EIO;
-    pr_info("post-real-reset restore ret=%d PIN=%08x FREQ=%08x PW2=%08x\n",
-        ret,value,readl(g+FREQ),readl(g+PW2));
+    log_pw=readl(g+PW2);log_freq=readl(g+FREQ);
+    pr_debug("post-real-reset restore ret=%d PIN=%08x FREQ=%08x PW2=%08x\n",
+        ret,value,log_freq,log_pw);
 out:
+    if (ret)
+        pr_err("post-reset audio restore failed rc=%d\n", ret);
     if(g)pci_iounmap(gpu,g);
     if(h)pci_iounmap(hda,h);
     if(saved && live(gpu,hda))pci_write_config_word(gpu,PCI_COMMAND,command);

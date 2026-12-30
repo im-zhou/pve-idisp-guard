@@ -125,7 +125,9 @@ int pair_live_hda_stop(void)
 {
 	struct target t={};int ret=acquire(&t,false);
 	if(!ret)ret=stop_hda(&t);
-	if(ret)pr_warn("HDA stop refused result=%d acquire_stage=%u power=%d\n",ret,acquire_stage,acquire_hda_power);
+	if (ret)
+		pr_err("HDA stop refused result=%d acquire_stage=%u power=%d\n",
+		       ret, acquire_stage, acquire_hda_power);
 	release(&t);return ret;
 }
 static int wait_frame(void __iomem *g)
@@ -209,6 +211,7 @@ static int stop_firmware_and_engines(void __iomem *g)
 int pair_live_prepare(bool closing,u32 native_freq)
 {
 	struct target t={};u32 pw,func,conf,value;unsigned int i;int ret;
+	bool parent_wake_failed = false;
 	calls++;active_a=false;phase=1;
 	ret=acquire(&t,true);if(ret)goto out;
 	pw_before=pw=readl(t.gm+0x45404);
@@ -216,7 +219,10 @@ int pair_live_prepare(bool closing,u32 native_freq)
 	if((pw&5)!=5 && closing){
 		ret=pair_wake_audio_for_close(t.gm,native_freq);
 		close_parent_wake_result=ret;
-		if(ret)goto out;
+		if (ret) {
+			parent_wake_failed = true;
+			goto out;
+		}
 		close_parent_wakes++;
 		pw=readl(t.gm+0x45404);
 	}
@@ -263,7 +269,17 @@ int pair_live_prepare(bool closing,u32 native_freq)
 	ret=0;
 out:
 	result=ret;release(&t);
-	pr_info("prepare=%u closing=%d result=%d phase=%u pipeA=%08x guc=%08x/%08x engines=%u frames=%u\n",calls,closing,ret,phase,pipe_a_before,guc_before,guc_after,engine_stops,audio_frames);
+	if (ret) {
+		if (phase == 3)
+			pr_err("engine stop failed closing=%d phase=%u engine=%u rc=%d\n",
+			       closing, phase, failed_engine, ret);
+		else if (parent_wake_failed)
+			pr_err("close parent wake failed phase=%u rc=%d\n", phase, ret);
+		else
+			pr_err("quiesce failed closing=%d phase=%u acquire_stage=%u rc=%d\n",
+			       closing, phase, acquire_stage, ret);
+	}
+	pr_debug("prepare=%u closing=%d result=%d phase=%u pipeA=%08x guc=%08x/%08x engines=%u frames=%u\n",calls,closing,ret,phase,pipe_a_before,guc_before,guc_after,engine_stops,audio_frames);
 	return ret;
 }
 bool pair_live_active_a_proven(void){return !result && active_a;}

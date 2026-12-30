@@ -1,5 +1,13 @@
 # Validation
 
+## 0.5.0 kernel logging, 2026-12-30
+
+An isolated Linux build with GCC 14 and `7.0.14-32-pve` headers passed Kbuild with `W=1`, the vermagic check and the private VFIO symbol check. The module contained Dynamic Debug entries. Kbuild skipped optional BTF generation because the build environment lacked `vmlinux`.
+
+A local C harness exercised the driver callbacks with simulated VFIO and hardware results. Opening both devices and completing one GPU reset ioctl produced four summaries. Closing in either order produced three, with the pair summary last. The harness also checked a partial open, the reset exercise, failures during preparation, reset, restore and HDA wake, and an unexpected reset notification.
+
+The module was not loaded on a host. To verify on hardware, capture the new kernel messages across a normal start and stop, count the `pve_idisp_live:` summaries, and check that register and power-well details appear only with [Dynamic Debug](../README.md#kernel-logging) enabled. Record any additional reset ioctls separately.
+
 ## Release candidate 0.4.0-rc6, 2026-12-30
 
 The kernel and DKMS checks below used private mount namespaces, separate module trees and temporary signing keys. The host stayed on `7.0.14-32-pve`. No new kernel was booted and no test module was loaded into the live kernel.

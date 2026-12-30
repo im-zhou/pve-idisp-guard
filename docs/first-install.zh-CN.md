@@ -79,13 +79,13 @@ git clone "$IDISP_REPO_URL" pve-idisp-guard && cd pve-idisp-guard
 
 ### 方式 B：源码压缩包
 
-将可信发布包和校验文件传到 PVE，核对 SHA256 后解压。以下文件名以 `0.4.0-rc6` 源码包为例，实际名称按下载文件调整。
+将可信发布包和校验文件传到 PVE，核对 SHA256 后解压。以下文件名以 `0.5.0` 源码包为例，实际名称按下载文件调整。
 
 ```sh
 install -d -m 0700 /root/src
 cd /root/src
-tar -xzf /root/pve-idisp-guard-0.4.0-rc6.tar.gz
-cd pve-idisp-guard-0.4.0-rc6
+tar -xzf /root/pve-idisp-guard-0.5.0.tar.gz
+cd pve-idisp-guard-0.5.0
 ```
 
 源码包不含 `.git` 也可以编译和安装。进入源码根目录后，确认能看到 `Makefile`、`VERSION`、`src/`、`examples/` 和 `docs/`。下文的 `make`、`build/` 和 `examples/` 均以这个目录为起点。

@@ -209,7 +209,10 @@ int pair_native_snapshot_init(unsigned int confirmation)
 {
 	confirm=confirmation;
 	last_result=run();
-	pr_info("result=%d sample=%d samples=%u frames=%u locks=%u/%u PMput=%d/%d; NO MMIO writes or resets\n",
+	if (last_result)
+		pr_err("capture failed rc=%d render=%d drm=%d modeset=%d samples=%u last_offset=%#x\n",
+		       last_result, render_opened, drm_entered, mode_config_locked, samples, failed_offset);
+	pr_debug("result=%d sample=%d samples=%u frames=%u locks=%u/%u PMput=%d/%d; NO MMIO writes or resets\n",
 		last_result,sample,samples,frames_advanced,locks_acquired,locks_released,codec_pm_put,gpu_pm_put);
 	return 0; /* Retain diagnostic parameters even after a refusal. */
 }

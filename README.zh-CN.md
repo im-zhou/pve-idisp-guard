@@ -136,6 +136,20 @@ proxmox-boot-tool refresh
 
 升级后先检查 `uname -r`、`idisp-ctl check <CONFIG>`、`idisp-ctl status <CONFIG>`、模块参数和服务日志，再在维护窗口对目标 VM 验证原生采样、启动、停止和冷恢复。若需要更换已登记的模块，保留现有登记和回滚资料，核对新哈希；不要对现有部署重复执行初始 `prepare`/`activate`，也不要在其他 VM 使用共享 VFIO 时卸载它们的模块。
 
+## 内核日志
+
+从 `0.5.0` 起，正常启动时，`pve_idisp_live` 在 GPU 和 HDA 打开后各记录一条摘要，成功的 GPU 复位 ioctl 再记录复位和 codec 重建结果。典型的一次启动共 4 条。正常停止时共 3 条，分别记录 HDA 唤醒与停止、GPU 关闭复位和两台设备全部关闭后的故障状态。额外的复位 ioctl 会产生额外摘要，其他内核组件的输出单独计算。
+
+故障和异常通知默认可见。寄存器、电源井、管线和采样明细默认关闭。内核支持 Dynamic Debug 时，可在模块已加载期间以 root 执行以下命令，按需查看后续操作的明细。
+
+```sh
+echo 'module pve_idisp_live file pair_*.c +p' > /proc/dynamic_debug/control
+# 复现问题并收集 dmesg 后关闭明细
+echo 'module pve_idisp_live file pair_*.c -p' > /proc/dynamic_debug/control
+```
+
+模块重新加载后需要重新开启。详细计数和最近一次结果仍可从 `/sys/module/pve_idisp_live/parameters/` 读取。
+
 ## 状态、解锁和回滚
 
 ```sh

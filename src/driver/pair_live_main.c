@@ -25,6 +25,8 @@ static int last_result=-999;
 static int hda_close_power_before=-999,hda_close_power_after=-999,hda_close_wake_result=-999;
 static unsigned short hda_close_pmcsr_before=0xffff,hda_close_pmcsr_after=0xffff;
 static bool faulted,exercise_running;
+/* Only report a completed pair after both devices were open together. */
+static bool pair_opened;
 static struct vfio_pci_core_device *gpu_device;
 module_param(confirm,uint,0400);module_param(pin_value,uint,0400);module_param(freq_value,uint,0400);
 module_param(gpu_opens,uint,0444);module_param(gpu_closes,uint,0444);
@@ -60,6 +62,16 @@ static int finish(void *context,enum vfio_pci_reset_reason reason,int reset_resu
 	last_result=ret;
 	return ret;
 }
+static const char *reset_name(enum vfio_pci_reset_reason reason)
+{
+	switch (reason) {
+	case VFIO_PCI_RESET_OPEN:   return "open";
+	case VFIO_PCI_RESET_IOCTL:  return "ioctl";
+	case VFIO_PCI_RESET_CONFIG: return "config";
+	case VFIO_PCI_RESET_CLOSE:  return exercise_running ? "exercise" : "close";
+	default:                    return "unknown";
+	}
+}
 static int guard_begin(struct vfio_pci_core_device *g,enum vfio_pci_reset_reason reason)
 {
 	struct pair_mmio_actions a={prepare,finish,g};int ret;
@@ -67,7 +79,14 @@ static int guard_begin(struct vfio_pci_core_device *g,enum vfio_pci_reset_reason
 	if(faulted)return -EIO;
 	guard_begins[reason]++;
 	ret=pair_mmio_begin(g,reason,&a);
-	if(ret){faulted=true;last_result=ret;}
+	if (ret) {
+		faulted = true;
+		last_result = ret;
+		/* The private core already reports real CLOSE failures. */
+		if (reason != VFIO_PCI_RESET_CLOSE || exercise_running)
+			pr_err("GPU %s reset preparation failed rc=%d faulted=1\n",
+			       reset_name(reason), ret);
+	}
 	return ret;
 }
 static int guard_end(struct vfio_pci_core_device *g,enum vfio_pci_reset_reason reason,int result)
@@ -75,8 +94,21 @@ static int guard_end(struct vfio_pci_core_device *g,enum vfio_pci_reset_reason r
 	int ret=pair_mmio_end(g,reason,result);
 	guard_ends[reason]++;
 	if(!ret && !exercise_running)real_reset_passes++;
-	if(ret)faulted=true;
-	pr_info("guard end reason=%u actual_reset_result=%d final=%d dry=%d\n",reason,result,ret,exercise_running);
+	if (ret) {
+		faulted = true;
+		if (reason != VFIO_PCI_RESET_CLOSE || exercise_running)
+			pr_err("GPU %s reset/restore failed reset=%d rc=%d faulted=1\n",
+			       reset_name(reason), result, ret);
+	} else if (!exercise_running && !faulted) {
+		/* A successful end includes the codec queries and final link state. */
+		if (reason == VFIO_PCI_RESET_IOCTL) {
+			pr_info("GPU ioctl reset OK\n");
+			pr_info("codec rebuild OK, live=1\n");
+		} else if (reason == VFIO_PCI_RESET_CLOSE) {
+			pr_info("GPU close reset OK, quiet=1\n");
+		}
+	}
+	pr_debug("guard end reason=%u actual_reset_result=%d final=%d dry=%d\n",reason,result,ret,exercise_running);
 	return ret;
 }
 static const struct vfio_pci_reset_guard_ops reset_guard={guard_begin,guard_end};
@@ -94,14 +126,29 @@ static int open_dev(struct vfio_device *d)
 	if(faulted)return -EIO;
 	if(t->audio && t->core.pdev->reset_methods[0])return -EPERM;
 	ret=vfio_pci_core_enable(&t->core);
-	if(ret)return ret;
+	if (ret) {
+		if (!faulted)
+			pr_err("%s open failed rc=%d\n", pci_name(t->core.pdev), ret);
+		return ret;
+	}
 	if(!t->audio){
 		ret=vfio_pci_igd_init(&t->core);
-		if(ret && ret!=-ENODEV){vfio_pci_core_disable(&t->core);return ret;}
+		if (ret && ret != -ENODEV) {
+			pr_err("GPU IGD setup failed rc=%d\n", ret);
+			vfio_pci_core_disable(&t->core);
+			return ret;
+		}
 		gpu_opens++;
 	}else hda_opens++;
 	vfio_pci_core_finish_enable(&t->core);t->opened=true;
-	pr_info("native private core open %s reset_works=%d\n",pci_name(t->core.pdev),t->core.reset_works);
+	pair_opened = gpu_opens != gpu_closes && hda_opens != hda_closes;
+	pr_debug("native private core open %s reset_works=%d\n",pci_name(t->core.pdev),t->core.reset_works);
+	if (!faulted) {
+		if (t->audio)
+			pr_info("HDA opened\n");
+		else
+			pr_info("GPU opened, reset OK\n");
+	}
 	return 0;
 }
 static void close_dev(struct vfio_device *d)
@@ -129,13 +176,31 @@ static void close_dev(struct vfio_device *d)
 			VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_ROM_REGION_INDEX)-VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR0_REGION_INDEX),true);
 		if(!ret)ret=pair_live_hda_stop();
 		up_write(&t->core.memory_lock);
-		pr_info("HDA close wake=%d state=%d->%d PMCSR=%04x->%04x stop=%d\n",hda_close_wake_result,
+		pr_debug("HDA close wake=%d state=%d->%d PMCSR=%04x->%04x stop=%d\n",hda_close_wake_result,
 			hda_close_power_before,hda_close_power_after,hda_close_pmcsr_before,hda_close_pmcsr_after,ret);
-		if(ret){faulted=true;last_result=ret;pair_live_contain();}
+		if (ret) {
+			faulted = true;
+			last_result = ret;
+			pair_live_contain();
+			if (hda_close_wake_result)
+				pr_err("HDA wake failed state=%d->%d rc=%d faulted=1\n",
+				       hda_close_power_before, hda_close_power_after, ret);
+		} else if (!faulted) {
+			pr_info("HDA wake %s->%s, stop OK\n",
+				pci_power_name(hda_close_power_before),
+				pci_power_name(hda_close_power_after));
+		}
 	}
 	vfio_pci_core_close_device(d);t->opened=false;
 	if(t->audio)hda_closes++;else gpu_closes++;
-	pr_info("private core close %s hda_stop=%d needs_reset=%d faulted=%d\n",pci_name(t->core.pdev),ret,t->core.needs_reset,faulted);
+	pr_debug("private core close %s hda_stop=%d needs_reset=%d faulted=%d\n",pci_name(t->core.pdev),ret,t->core.needs_reset,faulted);
+	if (pair_opened && gpu_opens == gpu_closes && hda_opens == hda_closes) {
+		pair_opened = false;
+		if (faulted)
+			pr_err("pair closed, faulted=1\n");
+		else
+			pr_info("pair closed, faulted=0\n");
+	}
 }
 static long ioctl_dev(struct vfio_device *d,unsigned int cmd,unsigned long arg)
 {
@@ -194,7 +259,11 @@ static void remove_dev(struct pci_dev *p)
 static void reset_prepare(struct pci_dev *p)
 {
 	prepare_notifies++;
-	if(p->device!=0x46a6 || !pair_hw_is_prepared()){unexpected_notifies++;faulted=true;}
+	if (p->device != 0x46a6 || !pair_hw_is_prepared()) {
+		unexpected_notifies++;
+		faulted = true;
+		pr_warn_ratelimited("unexpected reset notification on %s, faulted=1\n", pci_name(p));
+	}
 }
 static void reset_done(struct pci_dev *p){done_notifies++;}
 static const struct pci_error_handlers errors={.reset_prepare=reset_prepare,.reset_done=reset_done,.error_detected=vfio_pci_core_aer_err_detected};

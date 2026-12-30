@@ -164,6 +164,20 @@ After porting and validating the new kernel, remove the pin with `proxmox-boot-t
 
 After an update, check `uname -r`, `idisp-ctl check <CONFIG>`, status, module parameters and service logs. In a maintenance window, validate native sampling and the target VM's start/stop/cold-recovery cycle. Replacing an enrolled module requires preserving enrollment records and updating its selected hash; do not rerun initial `prepare`/`activate` over an existing installation. Never unload shared VFIO modules used by other VMs.
 
+## Kernel logging
+
+Starting with `0.5.0`, a typical startup produces four `pve_idisp_live` summaries. GPU and HDA open each produce one, and a successful GPU reset ioctl reports the reset and codec rebuild. A normal stop produces three summaries covering HDA wake and stop, the GPU close reset, and the fault state after both devices close. Additional reset ioctls produce additional summaries. Other kernel components log independently.
+
+Failures and unexpected reset notifications remain visible by default. On kernels with Dynamic Debug, run the following as root while the module is loaded to trace register, power well, pipe and snapshot details for subsequent operations.
+
+```sh
+echo 'module pve_idisp_live file pair_*.c +p' > /proc/dynamic_debug/control
+# Disable tracing after reproducing the issue and collecting dmesg.
+echo 'module pve_idisp_live file pair_*.c -p' > /proc/dynamic_debug/control
+```
+
+Re-enable tracing after a module reload if needed. Counters and last results remain available under `/sys/module/pve_idisp_live/parameters/`.
+
 ## Operations and rollback
 
 ```sh

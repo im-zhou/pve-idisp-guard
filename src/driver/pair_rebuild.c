@@ -103,7 +103,7 @@ static bool caps_ok(void __iomem *h)
 }
 static int enable_well(void __iomem *g, unsigned int index)
 {
-    u32 value;
+    u32 value,log_pw;
     int ret;
     /* Exact i915: index0=PG1, index1=PG2; PW_A is not an audio parent. */
     if(index==0) {
@@ -116,7 +116,9 @@ static int enable_well(void __iomem *g, unsigned int index)
     ret=readl_poll_timeout(g+PW,value,value!=~0U && (value&STATE(index)),10,20000);
     if(ret) return ret;
     ret=readl_poll_timeout(g+FUSE,value,value!=~0U && (value&BIT(26-index)),10,20000);
-    pr_info("enable idx=%u ret=%d PW=%08x FUSE=%08x\n",index,ret,readl(g+PW),value);
+    /* Keep diagnostic MMIO reads out of conditional logging macros. */
+    log_pw=readl(g+PW);
+    pr_debug("enable idx=%u ret=%d PW=%08x FUSE=%08x\n",index,ret,log_pw,value);
     return ret;
 }
 /* A guest D3 transition may leave both display/audio parent wells off.
@@ -125,7 +127,7 @@ static int enable_well(void __iomem *g, unsigned int index)
  */
 int pair_wake_audio_for_close(void __iomem *g,u32 freq)
 {
-    u32 before=readl(g+PW),old_freq;
+    u32 before=readl(g+PW),old_freq,log_freq,log_pw;
     int ret;
     if(freq!=0x8010 || before==~0U)return -EINVAL;
     ret=enable_well(g,0);if(ret)return ret;
@@ -133,7 +135,8 @@ int pair_wake_audio_for_close(void __iomem *g,u32 freq)
     old_freq=readl(g+FREQ);if(old_freq==~0U)return -EIO;
     /* Native audio get_power restores the cached frequency after power-on. */
     writel(freq,g+FREQ);readl(g+FREQ);
-    pr_info("close wake PW=%08x->%08x FREQ=%08x->%08x\n",before,readl(g+PW),old_freq,readl(g+FREQ));
+    log_freq=readl(g+FREQ);log_pw=readl(g+PW);
+    pr_debug("close wake PW=%08x->%08x FREQ=%08x->%08x\n",before,log_pw,old_freq,log_freq);
     return readl(g+FREQ)==freq?0:-EIO;
 }
 
@@ -164,7 +167,7 @@ static int immediate(void __iomem *h, unsigned int addr, u32 *response, u32 *irs
 
 static int quiet(void __iomem *g, void __iomem *h)
 {
-    u32 value, requests;
+    u32 value, requests,log_pin,log_pw,log_lctl,log_gctl;
     int ret;
     /* Same verified power-down order as postunbind v1.4. No display pipe
      * is active, child PW_B/C/D remain off, and both devices are driverless. */
@@ -200,8 +203,9 @@ static int quiet(void __iomem *g, void __iomem *h)
     writel((readl(g+WA)&~BIT(15))|(wa_before&BIT(15)),g+WA);readl(g+WA);
     quiet_return=!(readl(h+8)&1) && !(readl(g+PIN)&BIT(31)) &&
                  !(readl(g+PW)&(REQ(1)|STATE(1)));
-    pr_info("quiet ret=%d GCTL=%08x RESET_DEFAULT_LCTL=%08x PW=%08x PIN=%08x\n",
-            quiet_return?0:-EIO,readl(h+8),readl(h+0xc84),readl(g+PW),readl(g+PIN));
+    log_pin=readl(g+PIN);log_pw=readl(g+PW);log_lctl=readl(h+0xc84);log_gctl=readl(h+8);
+    pr_debug("quiet ret=%d GCTL=%08x RESET_DEFAULT_LCTL=%08x PW=%08x PIN=%08x\n",
+            quiet_return?0:-EIO,log_gctl,log_lctl,log_pw,log_pin);
     return quiet_return?0:-EIO;
 }
 
@@ -211,11 +215,15 @@ static int execute(void)
     void __iomem *g=NULL,*h=NULL;
     u16 gc=0,hc=0,gcap;
     u32 value,cg=0,external,pipe;
-    unsigned int streams,i;
+    u32 log_pin,log_pw,log_lctl,log_gctl,log_lctl0;
+    unsigned int streams,i,failed_phase=0;
     bool gl=false,hl=false,saved=false,cg_saved=false;
     int ret=-ENODEV;
     if(confirm!=0x51c846a6 || seed_freq!=0x8010 || !(seed_pin&BIT(31)) ||
-       (seed_pin&~PIN_FIELDS)) return -EINVAL;
+       (seed_pin&~PIN_FIELDS)) {
+        pr_err("invalid codec rebuild seed or confirmation rc=%d\n", -EINVAL);
+        return -EINVAL;
+    }
     gpu=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(2,0));
     hda=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(31,3));
     if(!gpu || !hda || gpu->vendor!=0x8086 || gpu->device!=0x46a6 ||
@@ -237,8 +245,9 @@ static int execute(void)
     phase=2;
     pw_before=readl(g+PW);pin_before=readl(g+PIN);freq_before=readl(g+FREQ);
     wa_before=readl(g+WA);fuse_before=readl(g+FUSE);
-    pr_info("prepared input: PW=%08x PIN=%08x FREQ=%08x WA=%08x FUSE=%08x GCTL=%08x LCTL1_RESET_DEFAULT=%08x\n",
-            pw_before,pin_before,freq_before,wa_before,fuse_before,readl(h+8),readl(h+0xc84));
+    log_lctl=readl(h+0xc84);log_gctl=readl(h+8);
+    pr_debug("prepared input: PW=%08x PIN=%08x FREQ=%08x WA=%08x FUSE=%08x GCTL=%08x LCTL1_RESET_DEFAULT=%08x\n",
+            pw_before,pin_before,freq_before,wa_before,fuse_before,log_gctl,log_lctl);
     if(!caps_ok(h) || readl(h+8)!=0 || readl(h+0xc84)!=0x00010004 ||
        (pw_before&(REQ(1)|STATE(1)|CHILDREN)) || (pin_before&BIT(31)) ||
        pw_before==~0U || pin_before==~0U || freq_before==~0U ||
@@ -291,8 +300,9 @@ static int execute(void)
     ret=readw_poll_timeout(h+0x0e,gcap,gcap&4,100,50000);
     wake_status=gcap;
     query_lsdiid0=readl(h+0xc4c);query_lsdiid1=readl(h+0xc8c);query_em1=readl(h+0x1000);
-    pr_info("wake ret=%d STATESTS=%04x LCTL0=%08x LCTL1=%08x LSDIID0=%08x LSDIID1=%08x EM1=%08x\n",
-            ret,gcap,readl(h+0xc44),readl(h+0xc84),query_lsdiid0,query_lsdiid1,query_em1);
+    log_lctl=readl(h+0xc84);log_lctl0=readl(h+0xc44);
+    pr_debug("wake ret=%d STATESTS=%04x LCTL0=%08x LCTL1=%08x LSDIID0=%08x LSDIID1=%08x EM1=%08x\n",
+            ret,gcap,log_lctl0,log_lctl,query_lsdiid0,query_lsdiid1,query_em1);
     if(ret) goto cleanup;
     phase=6;
     query_pw=readl(g+PW);query_pin=readl(g+PIN);query_gctl=readl(h+8);
@@ -302,21 +312,31 @@ static int execute(void)
     if(!query0_result && vendor0==0x14f11f87)
         query2_result=immediate(h,2,&vendor2,&query_irs2);
     else query2_result=-EIO;
-    pr_info("VFIO-OWNED LIVE QUERY vendor0=%08x rc0=%d IRS0=%04x vendor2=%08x rc2=%d IRS2=%04x\n",
+    pr_debug("VFIO-OWNED LIVE QUERY vendor0=%08x rc0=%d IRS0=%04x vendor2=%08x rc2=%d IRS2=%04x\n",
             vendor0,query0_result,query_irs0,vendor2,query2_result,query_irs2);
     ret=query0_result?:query2_result;
     if(!ret && (!queried_while_unbound || vendor0!=0x14f11f87 || vendor2!=0x8086281c)) ret=-ENODEV;
 cleanup:
+    if(ret)failed_phase=phase;
     if(!ret && leave_live) {
         phase=8;cleanup_result=0;live_return=true;
-        pr_info("leave LIVE after reset: GCTL=%08x LCTL1=%08x PW=%08x PIN=%08x\n",
-                readl(h+8),readl(h+0xc84),readl(g+PW),readl(g+PIN));
+        log_pin=readl(g+PIN);log_pw=readl(g+PW);log_lctl=readl(h+0xc84);log_gctl=readl(h+8);
+        pr_debug("leave LIVE after reset: GCTL=%08x LCTL1=%08x PW=%08x PIN=%08x\n",
+                log_gctl,log_lctl,log_pw,log_pin);
     } else {
         phase=7;
         cleanup_result=quiet(g,h);
         if(!ret) ret=cleanup_result;
     }
 out:
+    if (failed_phase == 6)
+        pr_err("codec query failed phase=6 rc=%d vendor0=%08x rc0=%d vendor2=%08x rc2=%d cleanup=%d\n",
+               ret, vendor0, query0_result, vendor2, query2_result, cleanup_result);
+    else if (ret && touched)
+        pr_err("codec rebuild failed phase=%u rc=%d cleanup=%d\n",
+               failed_phase ?: phase, ret, cleanup_result);
+    else if (ret)
+        pr_err("codec rebuild refused phase=%u rc=%d\n", phase, ret);
     if(cg_saved) pci_write_config_dword(hda,0x48,cg);
     if(g) pci_iounmap(gpu,g);
     if(h) pci_iounmap(hda,h);
@@ -342,7 +362,7 @@ int pair_codec_rebuild(u32 pin, u32 freq, bool gpu_locked, bool keep_live, bool 
     cleanup_result=-999;touched=false;phase=0;
     ret=execute();last_result=ret;
     if(!ret) {passed++;if(live_return)live_passes++;if(quiet_return)quiet_passes++;}
-    pr_info("rebuild call=%u result=%d passed=%u live=%u quiet=%u no-native=%d\n",
+    pr_debug("rebuild call=%u result=%d passed=%u live=%u quiet=%u no-native=%d\n",
             calls,ret,passed,live_passes,quiet_passes,queried_while_unbound);
     return ret;
 }
