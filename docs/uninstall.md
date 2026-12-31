@@ -2,13 +2,13 @@
 
 [中文说明](uninstall.zh-CN.md) · [Back to README](../README.md)
 
-Run the commands as root in Bash on the host. Replace `200` with your VMID and `0.7.0` with the version to remove.
+Run the commands as root in Bash on the host. Replace `200` with your VMID and `0.7.1` with the version to remove.
 
 Use section 1 to remove one driver version. For a full uninstall, start at section 2.
 
 ## 1. Remove one driver version
 
-`dkms-remove` removes the selected version from **all kernels on the host**. The VMID selects the configuration.
+`dkms-remove` removes the selected version from **all kernels on the host**. No VM configuration is required.
 
 Check the installed versions first. Verify that no VM needs this version on the running kernel or a fallback kernel.
 
@@ -20,16 +20,16 @@ dkms status -m pve-idisp-guard
 Remove the selected version and check the remaining registrations.
 
 ```bash
-idisp-ctl dkms-remove 200 0.7.0
+idisp-ctl dkms-remove 0.7.1
 dkms status -m pve-idisp-guard
 ```
 
 Removal deletes the DKMS registration, build artifacts and these two paths for the selected version.
 
-- Source copy at `/opt/pve-idisp-guard/src/pve-idisp-guard-0.7.0`
-- Symlink at `/usr/src/pve-idisp-guard-0.7.0`
+- Source copy at `/opt/pve-idisp-guard/src/pve-idisp-guard-0.7.1`
+- Symlink at `/usr/src/pve-idisp-guard-0.7.1`
 
-The Git checkout, other versions, VM configuration and current boot cache remain intact. If you still use the driver, confirm that a version shows `installed` for the target kernel before rebooting.
+The Git checkout, other versions, VM configuration and host boot cache remain intact. If you still use the driver, confirm that a version shows `installed` for the target kernel before rebooting.
 
 ## 2. Detach each VM before a full uninstall
 
@@ -78,7 +78,7 @@ readlink /var/lib/vz/snippets/pve-idisp-guard-200.sh | grep -Fx '/opt/pve-idisp-
 
 ## 3. Clean up the host
 
-Continue only after detaching all VMs and retiring the project on this host. Keep the last VM configuration and control tool until DKMS cleanup finishes.
+Continue only after detaching all VMs and retiring the project on this host. Keep the control tool until DKMS cleanup finishes.
 
 Check that the private driver has no bound PCI devices and the module has no users. Stop if removal fails. Never force the module to unload.
 
@@ -97,10 +97,10 @@ dkms status -m pve-idisp-guard
 ls -l /opt/pve-idisp-guard/src/ /usr/src/
 ```
 
-Run the removal command once per listed version. The example uses 0.7.0. Check for remaining registrations, source copies and version links afterward.
+Run the removal command once per listed version. The example uses 0.7.1. Check for remaining registrations, source copies and version links afterward.
 
 ```bash
-idisp-ctl dkms-remove 200 0.7.0
+idisp-ctl dkms-remove 0.7.1
 dkms status -m pve-idisp-guard
 ls -la /opt/pve-idisp-guard/src/
 find /usr/src -maxdepth 1 -name 'pve-idisp-guard-*' -ls
@@ -117,11 +117,12 @@ systemctl list-units --all 'pve-idisp-recover@*.service'
     find /opt/pve-idisp-guard/src -mindepth 1 -maxdepth 1 -print -quit | diff - /dev/null
     readlink /usr/sbin/idisp-ctl | grep -Fx '/opt/pve-idisp-guard/bin/idisp-ctl'
     readlink /usr/lib/systemd/system/pve-idisp-recover@.service | grep -Fx '/opt/pve-idisp-guard/systemd/pve-idisp-recover@.service'
+    readlink /usr/share/bash-completion/completions/idisp-ctl | grep -Fx '/opt/pve-idisp-guard/bin/idisp-ctl.bash'
     test ! -L /opt/pve-idisp-guard
     if mountpoint -q /opt/pve-idisp-guard; then exit 1; fi
     unlink /usr/sbin/idisp-ctl
     unlink /usr/lib/systemd/system/pve-idisp-recover@.service
-    rm -f -- /usr/share/bash-completion/completions/idisp-ctl
+    unlink /usr/share/bash-completion/completions/idisp-ctl
     rm -rf --one-file-system -- /opt/pve-idisp-guard
     systemctl daemon-reload
 )

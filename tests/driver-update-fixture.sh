@@ -1,9 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Sourced by the DKMS fixture. All device and module operations stay in $base.
-driver_paths() { sys=$base/live; pci=$base/pci; vm_lock=$base/vm.lock; }
-guard() { artifact_ok; }
-stopped() { [[ ! -e $base/running ]] || fail 'VM running'; }
+driver_paths() { sys=$base/live; pci=$base/pci; }
+CTL=fixture_identity
+fixture_identity() {
+    [[ $1 == identity && $2 == /run/qemu-server/9001.pid ]]
+    if [[ -e $base/running ]]; then echo '42 123'; else echo '0 0'; fi
+}
 native_owners() { [[ ! -e $base/foreign ]]; }
 native_idle() { :; }
 codec() { :; }
@@ -24,6 +27,7 @@ insmod() {
     [[ $value != 'candidate B' || ! ${REFUSE_LOAD:-} ]] || fail 'load failed'
     mkdir -p "$sys/holders" "$sys/parameters"
     modinfo -F srcversion "$MODULE_FILE" > "$sys/srcversion"
+    echo "$TEST_VERSION" > "$sys/version"
     echo 0 > "$sys/refcnt"
     echo guard > "$sys/parameters/mode"
     echo N > "$sys/parameters/faulted"

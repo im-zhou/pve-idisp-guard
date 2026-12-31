@@ -166,7 +166,7 @@ mkdir -p "$tmp/hook.99999999.ABC12345"
 touch "$case_dir/vm/9001/runtime/recovery-state.json.tmp.99999999.ABC123"
 launch
 [[ ! -e $tmp/hook.99999999.ABC12345 && ! -e $case_dir/vm/9001/runtime/recovery-state.json.tmp.99999999.ABC123 ]]
-mkdir "$tmp/driver.99999999.ABC12345"
+mkdir "$tmp/baseline.99999999.ABC12345"
 exec {busy}<"$tmp"
 flock -s "$busy"
 echo reset > "$case_dir/trigger"; wait_for starts 1; wait_for armed 2
@@ -188,11 +188,11 @@ jq -se 'all(.[]; .event == "SHUTDOWN" and .data.reason == "guest-reset" and .dat
     "$history"/*/trigger.json >/dev/null
 "$root/build/idisp-daemon-test" --config "$case_dir/config" > "$case_dir/restart.log" 2>&1 & controller=$!
 sleep 1; phase locked; starts 2; cleanup; controller=
-[[ -d $tmp/driver.99999999.ABC12345 ]]
+[[ -d $tmp/baseline.99999999.ABC12345 ]]
 exec {busy}<&-
 "$root/build/idisp-daemon-test" --config "$case_dir/config" --unlock --reset-budget > "$case_dir/unlock.log"
 grep -Fxq 'VM 9001 | Recovery unlocked, restart count reset' "$case_dir/unlock.log"
-[[ $(grep -cx cleanup-temporary "$case_dir/calls") == 2 && -d $tmp/driver.99999999.ABC12345 ]]
+[[ $(grep -cx cleanup-temporary "$case_dir/calls") == 2 && -d $tmp/baseline.99999999.ABC12345 ]]
 phase idle
 setup health-failure; touch "$case_dir/FAIL_HEALTH"; launch; echo reset > "$case_dir/trigger"; wait_for phase locked; starts 0; cleanup; controller=
 setup start-failure; touch "$case_dir/FAIL_START"; launch; echo reset > "$case_dir/trigger"; wait_for phase locked; starts 1; cleanup; controller=

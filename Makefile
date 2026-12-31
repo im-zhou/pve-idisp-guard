@@ -57,7 +57,10 @@ install: userspace install-control
 	ln -sfnT $(HOME_DIR)/systemd/$(UNIT) $(DESTDIR)/usr/lib/systemd/system/$(UNIT)
 install-control: build/idisp-ctl
 	install -d -m 0755 $(ROOT)/bin $(DESTDIR)/usr/sbin
-	install -Dm 0644 packaging/idisp-ctl.bash $(DESTDIR)/usr/share/bash-completion/completions/idisp-ctl
+	install -d -m 0700 $(ROOT)/driver $(ROOT)/driver/boot $(ROOT)/driver/tmp $(ROOT)/driver/snapshots
+	install -d -m 0755 $(DESTDIR)/usr/share/bash-completion/completions
+	install -m 0644 packaging/idisp-ctl.bash $(ROOT)/bin/idisp-ctl.bash
+	ln -sfnT $(HOME_DIR)/bin/idisp-ctl.bash $(DESTDIR)/usr/share/bash-completion/completions/idisp-ctl
 	install -m 0644 runtime/idisp-functions.sh $(ROOT)/bin/.functions.new
 	install -m 0755 build/idisp-ctl $(ROOT)/bin/.ctl.new
 	mv -fT $(ROOT)/bin/.functions.new $(ROOT)/bin/idisp-functions.sh

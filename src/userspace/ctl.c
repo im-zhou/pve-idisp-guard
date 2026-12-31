@@ -98,51 +98,60 @@ static int descendant(pid_t ancestor, unsigned long long start)
 #define IDISP_DAEMON_PATH "/opt/pve-idisp-guard/bin/idisp-daemon"
 #endif
 
+enum argument_kind { VM_CONFIG, HOST_REQUIRED, HOST_OPTIONAL, HOST_NONE };
 struct admin_action {
+    enum argument_kind kind;
     const char *name, *args, *description;
 };
 
 static const struct admin_action actions[] = {
-    {"status",        "CONFIG",                 "Show service and recovery state."},
-    {"check",         "CONFIG",                 "Check kernel and hardware compatibility."},
-    {"prepare",       "CONFIG",                 "Prepare boot state with the VM stopped."},
-    {"activate",      "CONFIG [--replace-hook]", "Set up passthrough, QEMU and the VM hook."},
-    {"re-enroll",     "CONFIG",                 "Review changes and update the VM baseline."},
-    {"enable",        "CONFIG",                 "Enable and start the recovery service."},
-    {"disable",       "CONFIG",                 "Stop and disable the recovery service."},
-    {"inhibit",       "CONFIG",                 "Suspend recovery until unlocked."},
-    {"unlock",        "CONFIG [--reset-budget]", "Unlock recovery. Keep the budget by default."},
-    {"dkms-install",  "CONFIG SOURCE_ROOT",     "Install or upgrade the driver from source."},
-    {"dkms-status",   "CONFIG",                 "Show DKMS status and the selected module."},
-    {"dkms-remove",   "CONFIG VERSION",         "Remove from all kernels and delete source."},
-    {"driver-update", "CONFIG [--check]",       "Check or update the driver for this boot."},
+    {VM_CONFIG,     "status",        "CONFIG",                 "Show service and recovery state."},
+    {VM_CONFIG,     "check",         "CONFIG",                 "Check kernel and hardware compatibility."},
+    {VM_CONFIG,     "prepare",       "CONFIG",                 "Prepare boot state with the VM stopped."},
+    {VM_CONFIG,     "activate",      "CONFIG [--replace-hook]", "Set up passthrough, QEMU and the VM hook."},
+    {VM_CONFIG,     "re-enroll",     "CONFIG",                 "Review changes and update the VM baseline."},
+    {VM_CONFIG,     "enable",        "CONFIG",                 "Enable and start the recovery service."},
+    {VM_CONFIG,     "disable",       "CONFIG",                 "Stop and disable the recovery service."},
+    {VM_CONFIG,     "inhibit",       "CONFIG",                 "Suspend recovery until unlocked."},
+    {VM_CONFIG,     "unlock",        "CONFIG [--reset-budget]", "Unlock recovery. Keep the budget by default."},
+    {HOST_REQUIRED, "dkms-install",  "SOURCE_ROOT",            "Install or upgrade the host driver from source."},
+    {HOST_NONE,     "dkms-status",   "",                       "Show installed, selected and loaded drivers."},
+    {HOST_REQUIRED, "dkms-remove",   "VERSION",                "Remove from all kernels and delete source."},
+    {HOST_OPTIONAL, "driver-update", "[--check]",              "Check or switch the host driver for this boot."},
 };
 
 static void show_help(FILE *out, const struct admin_action *action)
 {
     if (action) {
-        fprintf(out, "Usage: idisp-ctl %s %s\n%s\n", action->name, action->args, action->description);
+        fprintf(out, "Usage: idisp-ctl %s%s%s\n%s\n", action->name, *action->args ? " " : "",
+                action->args, action->description);
     } else {
         fputs("idisp-ctl - Manage Intel display audio recovery on Proxmox VE\n\n"
-              "Usage: idisp-ctl ACTION CONFIG [ARG]\n"
+              "Usage: idisp-ctl ACTION [ARGS]\n"
               "       idisp-ctl help [ACTION]\n"
               "       idisp-ctl -h | --help\n"
               "       idisp-ctl -v | --version\n\n"
-              "Management commands (root required)\n", out);
+              "VM commands (root required)\n", out);
         for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
             const struct admin_action *a = &actions[i];
+            if (i && actions[i - 1].kind == VM_CONFIG && a->kind != VM_CONFIG)
+                fputs("\nHost driver commands (root required)\n", out);
             fprintf(out, "  %s %-*s  %s\n", a->name, 31 - (int)strlen(a->name), a->args, a->description);
         }
     }
-    fputs("\nCONFIG is a VMID (100..999999, no leading zeros) or a file path.\n"
-          "A VMID selects /opt/pve-idisp-guard/config/<VMID>.conf and must match\n"
-          "the VMID inside. Both activate and enable require this default path.\n"
-          "Stop the VM before prepare, activate, re-enroll or driver-update.\n", out);
+    if (!action || action->kind == VM_CONFIG)
+        fputs("\nCONFIG is a VMID (100..999999, no leading zeros) or a file path.\n"
+              "A VMID selects /opt/pve-idisp-guard/config/<VMID>.conf and must match\n"
+              "the VMID inside. Both activate and enable require this default path.\n"
+              "Stop the VM before prepare, activate or re-enroll.\n", out);
+    if (!action || !strcmp(action->name, "driver-update"))
+        fputs("Before driver-update, stop guests using the pair and wait for recovery to be idle.\n", out);
     if (!action)
         fputs("\nExamples\n"
               "  idisp-ctl status 102\n"
               "  idisp-ctl status /opt/pve-idisp-guard/config/102.conf\n"
-              "  idisp-ctl driver-update 102 --check\n"
+              "  idisp-ctl dkms-install .\n"
+              "  idisp-ctl driver-update --check\n"
               "\nNative query: codec BDF VENDOR0 VENDOR2\n"
               "Internal interfaces: --config FILE ACTION [ARG] | hook FILE VMID PHASE\n", out);
 }
@@ -179,7 +188,10 @@ int main(int argc, char **argv)
     const char *name = topic ? argv[2] : argv[1];
     for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
         if (strcmp(name, actions[i].name)) continue;
-        if (argc == 2) { show_help(stderr, &actions[i]); return 2; }
+        if (argc == 2 && (actions[i].kind == VM_CONFIG || actions[i].kind == HOST_REQUIRED)) {
+            show_help(stderr, &actions[i]);
+            return 2;
+        }
         bool help = topic;
         for (int j = 2; j < argc; j++) {
             if (help_flag(argv[j])) help = true;

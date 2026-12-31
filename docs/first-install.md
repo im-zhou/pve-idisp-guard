@@ -32,29 +32,35 @@ Install the build dependencies and the headers for the running kernel.
 apt install --no-install-recommends "proxmox-headers-$(uname -r)" build-essential gcc-14 libjson-c-dev libelf-dev libssl-dev pahole jq dkms kmod psmisc zstd xz-utils gzip
 ```
 
-Install the programs and create the VM configuration. The block stops if the configuration path already exists to avoid overwriting it.
+### Install the host driver
+
+Run each command separately and stop on error. The final `.` refers to the source directory. If DKMS already lists this version, skip `dkms-install` and verify that the running kernel shows `installed`.
+
+```bash
+make install CC=gcc-14
+idisp-ctl dkms-install .
+idisp-ctl dkms-status
+```
+
+Programs, configuration, managed driver sources and runtime state live under `/opt/pve-idisp-guard/`. The command, Bash completion, systemd service and DKMS source entries are symlinks. DKMS manages its system build tree and kernel modules.
+
+### Enroll a VM
+
+Create a separate configuration for each guest. The block stops if the configuration path already exists.
 
 ```bash
 (
     set -e
     test ! -e /opt/pve-idisp-guard/config/200.conf
     test ! -L /opt/pve-idisp-guard/config/200.conf
-    make install CC=gcc-14
     install -m 0600 examples/adlp.conf /opt/pve-idisp-guard/config/200.conf
     sed -i 's/^VMID=.*/VMID=200/' /opt/pve-idisp-guard/config/200.conf
 )
 ```
 
-Install the driver from the project source root. The final `.` refers to the current directory. Skip this step if DKMS already lists this version on the host.
+Run one command at a time. The first preparation caches the driver and samples the hardware for this host boot. Only one guest can use the device pair at a time.
 
 ```bash
-idisp-ctl dkms-install 200 .
-```
-
-Run the checks and enable the service one command at a time. Stop at the first error.
-
-```bash
-idisp-ctl dkms-status 200
 idisp-ctl check 200
 idisp-ctl prepare 200
 idisp-ctl activate 200

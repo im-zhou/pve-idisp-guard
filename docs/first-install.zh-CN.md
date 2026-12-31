@@ -24,35 +24,41 @@ qm config 200 --current 1
 
 以 root 身份在宿主机的项目源码根目录执行，将命令和文件路径中的 `200` 换成实际 VMID
 
-安装编译所需要的软件和内核源码:
+安装编译依赖和当前内核的头文件
 
 ```bash
 apt install --no-install-recommends "proxmox-headers-$(uname -r)" build-essential gcc-14 libjson-c-dev libelf-dev libssl-dev pahole jq dkms kmod psmisc zstd xz-utils gzip
 ```
 
-安装程序并创建 VM 配置，若配置已存在则停止，避免覆盖
+### 安装宿主机驱动
+
+以下命令逐条执行，遇到错误先停止。末尾的 `.` 表示当前源码目录。若宿主机已登记该版本，跳过 `dkms-install`，确认当前内核的状态为 `installed`
+
+```bash
+make install CC=gcc-14
+idisp-ctl dkms-install .
+idisp-ctl dkms-status
+```
+
+程序、配置、驱动源码副本和运行状态统一存放在 `/opt/pve-idisp-guard/`。命令、Bash 补全、systemd 服务和 DKMS 源码入口使用软链接。DKMS 管理系统的构建目录和内核模块
+
+### 接入虚拟机
+
+每台 VM 单独创建配置，若配置已存在则停止，避免覆盖
 
 ```bash
 (
     set -e
     test ! -e /opt/pve-idisp-guard/config/200.conf
     test ! -L /opt/pve-idisp-guard/config/200.conf
-    make install CC=gcc-14
     install -m 0600 examples/adlp.conf /opt/pve-idisp-guard/config/200.conf
     sed -i 's/^VMID=.*/VMID=200/' /opt/pve-idisp-guard/config/200.conf
 )
 ```
 
-在源码根目录安装驱动，末尾的 `.` 表示当前目录，同一宿主机已登记该版本时跳过这一步
+逐条检查、准备并启用服务。首次准备会为本次宿主机启动缓存驱动并采集硬件参数。同一对设备一次只能由一台 VM 使用
 
 ```bash
-idisp-ctl dkms-install 200 .
-```
-
-逐条检查并启用服务，遇到错误先停止
-
-```bash
-idisp-ctl dkms-status 200
 idisp-ctl check 200
 idisp-ctl prepare 200
 idisp-ctl activate 200

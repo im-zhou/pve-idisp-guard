@@ -10,7 +10,7 @@ export k
 version=$(cat VERSION)
 export TEST_VERSION=$version
 arch=x86_64
-mkdir -m 700 -p "$base"/{bin,headers,src/driver,vm/9001/runtime/boot,vm/9001/tmp,vm/9001/snapshots}
+mkdir -m 700 -p "$base"/{bin,headers,src/driver,vm/9001/runtime,vm/9001/tmp,vm/9001/snapshots}
 
 # Stub only the Kbuild boundary and object inspection. Run the shipped
 # DKMS command against a different series and make failures observable.
@@ -81,11 +81,13 @@ dkms() {
     if [[ $1 == build ]]; then echo 'fixture dkms build failure'; return 10; fi
     if [[ $1 == install ]]; then touch "$base/unexpected-install"; exit 1; fi
     [[ $1 == status ]] || exit 1
+    if [[ ${EMPTY:-} ]]; then return 0; fi
     echo "pve-idisp-guard/$TEST_VERSION, $k, x86_64: ${STATUS:-installed}"
 }
 modinfo() {
     case "$1 $2" in
-        "-k $k") echo "${LOCATION:-$base/modules/$k/updates/dkms/pve_idisp_live.ko}" ;;
+        "-k $k") [[ ! ${EMPTY:-} ]] || return 1; echo "${LOCATION:-$base/modules/$k/updates/dkms/pve_idisp_live.ko}" ;;
+        '-F version') echo "$TEST_VERSION" ;;
         '-F name') echo "${MODNAME:-pve_idisp_live}" ;;
         '-F srcversion') sha256sum "$3" | cut -c1-24 ;;
         '-F vermagic') echo "${MAGIC:-$k} SMP modversions" ;;
@@ -103,9 +105,9 @@ case $1 in
     update)
         shift
         source tests/driver-update-fixture.sh
-        admin_main driver-update "$base/config" "$@" ;;
-    failure) load_config "$base/config" raw; dkms_step "$base/registration.log" build; dkms_step "$base/registration.log" install ;;
-    status) admin_main dkms-status "$base/config" ;;
+        admin_main driver-update "$@" ;;
+    failure) load_driver; dkms_step "$base/registration.log" build; dkms_step "$base/registration.log" install ;;
+    status) source tests/driver-update-fixture.sh; admin_main dkms-status ;;
     changed)
         load_config "$base/config"
         echo replaced > "$MODULE_FILE"
@@ -123,6 +125,7 @@ case $1 in
         }
         handoff
         exit 1 ;;
+    boot-second) load_config "$base/second"; [[ $MODULE_FILE == "$base/driver/boot/$BOOT_ID/dkms/$MODULE.ko" ]]; cmp "$MODULE_FILE" "$base/original" ;;
     boot) load_config "$base/config"; [[ $MODULE_ORIGIN == dkms-boot ]]; artifact_ok; cmp "$MODULE_FILE" "$base/original" ;;
     *) exit 2 ;;
 esac
@@ -139,9 +142,16 @@ grep -q 'fixture dkms build failure' "$base/cli.log"
 grep -q 'snapshots/dkms' "$base/cli.log"
 cp "$base/config" "$base/before"
 cp "$tree/$module" "$base/original"
+EMPTY=yes run status > "$base/empty"
+grep -Fxq 'Selection source: none' "$base/empty"
 run status > "$base/selected"
 grep -q 'Selection source: dkms-installed' "$base/selected"
-[[ -z $(find "$base/vm/9001/runtime/boot" -mindepth 1) ]]
+grep -Fq "Installed version: $version" "$base/selected"
+grep -Fq 'Loaded module: none' "$base/selected"
+run update --check
+run update
+[[ ! -e $base/live && ! -e $base/vm/9001/runtime/boot ]]
+[[ -z $(find "$base/driver/boot" -mindepth 1) ]]
 STATUS=built reject not-installed
 TEST_ARCH=aarch64 reject wrong-architecture
 STATUS='installed (WARNING! Diff)' reject inconsistent
@@ -159,15 +169,17 @@ mv "$link" "$base/dkms/inactive"; reject unregistered
 mv "$base/dkms/inactive" "$link"
 if run changed > "$base/changed.log" 2>&1; then exit 1; fi
 grep -q 'changed during selection' "$base/changed.log"
-[[ ! -e $base/vm/9001/runtime/boot/$(cat /proc/sys/kernel/random/boot_id)/dkms ]]
+[[ ! -e $base/driver/boot/$(cat /proc/sys/kernel/random/boot_id)/dkms ]]
 cp "$base/original" "$installed/$module"
 gzip -c "$tree/$module" > "$tree/$module.gz"
 cp "$tree/$module.gz" "$installed/$module.gz"
 LOCATION=$installed/$module.gz run pin
 echo changed > "$installed/$module"
 STATUS=broken run boot
+sed 's/9001/9002/' "$base/config" > "$base/second"
+run boot-second
 cmp "$base/before" "$base/config"
-cache=$(echo "$base/vm/9001/runtime/boot/"*/dkms)
+cache=$(echo "$base/driver/boot/"*/dkms)
 cp "$cache/selected.json" "$base/selected.json"
 jq '.boot="old-boot"' "$base/selected.json" > "$cache/selected.json"; reject wrong-boot
 jq '.profile="other"' "$base/selected.json" > "$cache/selected.json"; reject wrong-profile

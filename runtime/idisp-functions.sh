@@ -8,13 +8,27 @@ DAEMON=${IDISP_DAEMON:-$IDISP_HOME/bin/idisp-daemon}
 fail() { printf 'idisp: %s\n' "$*" >&2; return 1; }
 require_root() { [[ $EUID == 0 ]] || fail 'root required'; }
 valid_vmid() { [[ $1 =~ ^[1-9][0-9]{2,5}$ ]]; }
+# The host owns one fixed PCI pair and one module selection per boot.
+load_driver() {
+    PROFILE=adlp-46a6-51c8 GPU_BDF=0000:00:02.0 HDA_BDF=0000:00:1f.3
+    AUX=(0000:00:1f.4 0000:00:1f.5)
+    DEVICES=("$GPU_BDF" "$HDA_BDF" "${AUX[@]}")
+    NATIVE=(i915 snd_hda_intel i801_smbus intel-spi)
+    MODULE=pve_idisp_live DRIVER=pve-idisp-live
+    RUNNING_KERNEL=$(uname -r)
+    MODULE_FILE= MODULE_HASH= MODULE_ORIGIN=
+    BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)
+    DRIVER_DIR=$IDISP_HOME/driver
+    DRIVER_TMP=$DRIVER_DIR/tmp
+    BOOT_STATE=$DRIVER_DIR/boot/$BOOT_ID
+}
 load_config() {
+    load_driver
     CONFIG=$1
     [[ -f $CONFIG && ! -L $CONFIG && $(stat -c %u "$CONFIG") == 0 ]] || fail 'invalid configuration owner/type'
     local mode key value
     mode=$(stat -c %a "$CONFIG"); (( (8#$mode & 8#022) == 0 )) || fail 'configuration is writable by group/others'
-    STORAGE=local PROFILE=adlp-46a6-51c8 HISTORY_KEEP=3
-    VMID= GPU_BDF=0000:00:02.0 HDA_BDF=0000:00:1f.3
+    STORAGE=local HISTORY_KEEP=3 VMID=
     while IFS='=' read -r key value || [[ -n $key ]]; do
         [[ -z $key || $key == \#* ]] && continue
         [[ $value =~ ^[a-zA-Z0-9_./:-]+$ ]] || fail "invalid value for $key"
@@ -34,22 +48,28 @@ load_config() {
     QMP_SOCKET=$STATE_DIR/idisp-qmp
     PID_FILE=/run/qemu-server/$VMID.pid
     VM_CONFIG=/etc/pve/qemu-server/$VMID.conf
-    BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)
-    BOOT_STATE=$STATE_DIR/boot/$BOOT_ID
-    AUX=(0000:00:1f.4 0000:00:1f.5)
-    DEVICES=("$GPU_BDF" "$HDA_BDF" "${AUX[@]}")
-    NATIVE=(i915 snd_hda_intel i801_smbus intel-spi)
-    MODULE=pve_idisp_live DRIVER=pve-idisp-live
-    RUNNING_KERNEL=$(uname -r)
-    MODULE_FILE= MODULE_HASH= MODULE_ORIGIN=
     if [[ ${2:-} != raw ]]; then kernel_resolve; fi
 }
-init_dirs() {
+ensure_dirs() {
     local dir
-    for dir in "$IDISP_HOME" "$IDISP_HOME/vm" "$VM_DIR" "$STATE_DIR" "$TMP_DIR" "$SNAP_DIR" "$SNAP_DIR/attempt" "$STATE_DIR/boot"; do
+    for dir in "$@"; do
         if [[ ! -e $dir ]]; then mkdir -m 700 -p -- "$dir"; fi
         trusted_tree "$dir" "$IDISP_HOME"
     done
+}
+init_driver_dirs() {
+    ensure_dirs "$IDISP_HOME" "$DRIVER_DIR" "$DRIVER_TMP" "$DRIVER_DIR/boot" "$DRIVER_DIR/snapshots"
+}
+init_dirs() {
+    init_driver_dirs
+    ensure_dirs "$IDISP_HOME/vm" "$VM_DIR" "$STATE_DIR" "$TMP_DIR" "$SNAP_DIR" "$SNAP_DIR/attempt"
+}
+# Resolve the module only after taking this lock. A start that waited for
+# maintenance must see the published selection or the incomplete marker.
+driver_lock() {
+    trusted_tree "$DRIVER_DIR" "$IDISP_HOME"
+    exec {driverfd}<"$DRIVER_DIR"
+    flock "$@" "$driverfd" || fail 'host driver busy'
 }
 root_file_ok() {
     [[ -f $1 && ! -L $1 && $(stat -c %u "$1") == 0 ]] || fail 'untrusted file owner or type'
@@ -75,11 +95,11 @@ trusted_tree() {
 # Hold a shared lock from before mktemp through rename or the EXIT trap.
 # A hook or an administration job can outlive the service that launched it.
 use_tmp_dir() {
-    exec {tmpfd}<"$TMP_DIR"
+    exec {tmpfd}<"${1:-$TMP_DIR}"
     flock -s "$tmpfd"
 }
 
-# Called only for exact project names below trusted, VM-private directories.
+# cleanup_work supplies a trusted VM or host directory and the mount list.
 remove_idle_temp() {
     local entry=$1 owner=$2 unsafe parent errors rc=0
     local -a paths
@@ -87,9 +107,9 @@ remove_idle_temp() {
     [[ ! -e /proc/$owner ]] || return 0
     # Exclude mount points on the path and inside it, including bind mounts
     # on the same device that --one-file-system cannot detect.
-    [[ $entry == "$VM_DIR/"* && $mounts != *$'\n'"$entry/"* ]] || return 0
+    [[ $entry == "$root/"* && $mounts != *$'\n'"$entry/"* ]] || return 0
     parent=$entry
-    while [[ $parent != "$VM_DIR" ]]; do
+    while [[ $parent != "$root" ]]; do
         [[ $mounts != *$'\n'"$parent"$'\n'* ]] || return 0
         parent=${parent%/*}
     done
@@ -122,32 +142,46 @@ cleanup_temp_files() {
     done
 }
 
-cleanup_temporary() (
-    local tmpfd entry name dir mounts rc=0 LC_ALL=C
-    trusted_tree "$TMP_DIR" "$IDISP_HOME"
-    trusted_tree "$STATE_DIR" "$IDISP_HOME"
-    exec {tmpfd}<"$TMP_DIR"
+cleanup_work() (
+    local root=$1 kinds=$2 tmpfd entry name dir mounts rc=0 LC_ALL=C
+    trusted_tree "$root/tmp" "$IDISP_HOME"
+    exec {tmpfd}<"$root/tmp"
     flock -n -E 75 "$tmpfd" || rc=$?
-    if (( rc == 75 )); then echo 'idisp: temporary files busy, skipping cleanup'; exit 0; fi
+    if (( rc == 75 )); then echo "idisp: $root/tmp busy, skipping cleanup"; exit 0; fi
     (( rc == 0 )) || exit "$rc"
+    if [[ $root == "$DRIVER_DIR" ]]; then
+        # DKMS installation holds the tmp lock. Boot and module writers hold
+        # the driver lock, including while publishing a new seed.
+        local driverfd
+        exec {driverfd}<"$DRIVER_DIR"
+        flock -n -E 75 "$driverfd" || rc=$?
+        if (( rc == 75 )); then echo 'idisp: host driver busy, skipping cleanup'; exit 0; fi
+        (( rc == 0 )) || exit "$rc"
+        trusted_tree "$DRIVER_DIR/boot" "$IDISP_HOME"
+    else
+        trusted_tree "$STATE_DIR" "$IDISP_HOME"
+    fi
     mounts=$(awk '{print $5}' /proc/self/mountinfo)
     [[ -n $mounts ]] || fail 'cannot determine mount points'
     mounts=$'\n'$mounts$'\n'
     shopt -s nullglob
-    for entry in "$TMP_DIR"/*; do
+    for entry in "$root/tmp"/*; do
         [[ -d $entry && ! -L $entry ]] || continue
         name=${entry##*/}
-        if [[ $name =~ ^(boot|dkms|driver|hook|baseline|re-enroll)\.([1-9][0-9]*)\.[a-zA-Z0-9]{8}$ ]]; then
+        if [[ $name =~ ^($kinds)\.([1-9][0-9]*)\.[a-zA-Z0-9]{8}$ ]]; then
             remove_idle_temp "$entry" "${BASH_REMATCH[2]}"
         fi
     done
+    if [[ $root == "$DRIVER_DIR" ]]; then
+        for dir in "$DRIVER_DIR"/boot/*; do
+            [[ -d $dir && ! -L $dir && ${dir##*/} =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]] || continue
+            trusted_tree "$dir" "$IDISP_HOME"
+            cleanup_temp_files "$dir/seed.conf"
+        done
+        exit 0
+    fi
     cleanup_temp_files "$STATE_DIR/recovery-state.json"
     cleanup_temp_files "$STATE_DIR/auto-attempt.json"
-    for dir in "$STATE_DIR"/boot/*; do
-        [[ -d $dir && ! -L $dir && ${dir##*/} =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]] || continue
-        trusted_tree "$dir" "$IDISP_HOME"
-        cleanup_temp_files "$dir/seed.conf"
-    done
     trusted_tree "$SNAP_DIR/attempt" "$IDISP_HOME"
     for dir in "$SNAP_DIR"/attempt/*; do
         [[ -d $dir && ! -L $dir && ${dir##*/} =~ ^[0-9]{19}-id[a-zA-Z0-9]{6}$ ]] || continue
@@ -156,12 +190,21 @@ cleanup_temporary() (
     done
 )
 
-# Only completed, project-named records in this VM's private tree expire.
+cleanup_temporary() {
+    cleanup_work "$VM_DIR" 'hook|baseline|re-enroll'
+    if [[ -d $DRIVER_DIR ]]; then cleanup_work "$DRIVER_DIR" 'boot|dkms|driver'; fi
+}
+
+# VM policy controls VM history only. The host keeps three records per kind.
 # Writers publish by rename. The daemon serializes recovery attempts.
 prune_records() (
-    local kind=$1 keep=$HISTORY_KEEP dir entry name count=0
-    [[ $kind =~ ^(attempt|baseline|boot|dkms|hook-[a-z-]+)$ ]] || fail 'invalid history category'
-    dir=$SNAP_DIR/$kind
+    local kind=$1 keep dir entry name count=0
+    case $kind in
+        boot|dkms) dir=$DRIVER_DIR/snapshots/$kind; keep=3 ;;
+        attempt|baseline|hook-*) dir=$SNAP_DIR/$kind; keep=$HISTORY_KEEP ;;
+        *) fail 'invalid history category' ;;
+    esac
+    [[ $kind =~ ^[a-z-]+$ ]] || fail 'invalid history category'
     trusted_tree "$dir" "$IDISP_HOME"
     if [[ $kind == boot ]]; then keep=$((keep-1)); fi
     exec 8<"$dir"; flock 8
@@ -176,11 +219,16 @@ prune_records() (
     done
 )
 archive_record() {
-    local kind=$1 work=$2 dir=$SNAP_DIR/$1 target
-    [[ $kind =~ ^(baseline|boot|dkms|hook-[a-z-]+)$ ]] || fail 'invalid record type'
-    [[ ${work%/*} == "$TMP_DIR" && ${work##*/} =~ ^[a-z-]+\.[1-9][0-9]*\.[a-zA-Z0-9]{8}$ && -d $work && ! -L $work ]] || fail 'invalid temporary record'
-    trusted_tree "$TMP_DIR" "$IDISP_HOME"
-    trusted_tree "$SNAP_DIR" "$IDISP_HOME"
+    local kind=$1 work=$2 tmp snapshots dir target
+    case $kind in
+        boot|dkms) tmp=$DRIVER_TMP; snapshots=$DRIVER_DIR/snapshots ;;
+        baseline|hook-*) tmp=$TMP_DIR; snapshots=$SNAP_DIR ;;
+        *) fail 'invalid record type' ;;
+    esac
+    [[ $kind =~ ^[a-z-]+$ && ${work%/*} == "$tmp" && ${work##*/} =~ ^[a-z-]+\.[1-9][0-9]*\.[a-zA-Z0-9]{8}$ && -d $work && ! -L $work ]] || fail 'invalid temporary record'
+    trusted_tree "$tmp" "$IDISP_HOME"
+    trusted_tree "$snapshots" "$IDISP_HOME"
+    dir=$snapshots/$kind
     mkdir -m 700 -p -- "$dir"
     trusted_tree "$dir" "$dir"
     target=$dir/$(date +%s%N)-${work##*.}
@@ -190,12 +238,11 @@ archive_record() {
 # Keep the active seed, native policy and module outside the history tree.
 begin_boot() (
     local old work
-    trusted_tree "$STATE_DIR/boot" "$IDISP_HOME"
-    exec 8<"$STATE_DIR/boot"; flock 8
-    for old in "$STATE_DIR"/boot/*; do
+    trusted_tree "$DRIVER_DIR/boot" "$IDISP_HOME"
+    for old in "$DRIVER_DIR"/boot/*; do
         [[ $old != "$BOOT_STATE" && -d $old && ! -L $old &&
            ${old##*/} =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]] || continue
-        work=$(mktemp -d "$TMP_DIR/boot.$$.XXXXXXXX")
+        work=$(mktemp -d "$DRIVER_TMP/boot.$$.XXXXXXXX")
         printf '%s\n' "${old##*/}" > "$work/boot-id"
         mv -T -- "$old" "$work/data"
         rm -rf --one-file-system -- "$work/data/dkms"
@@ -270,7 +317,7 @@ kernel_resolve() {
         dkms_candidate "$RUNNING_KERNEL"
     fi
 }
-# Both pre-start and driver-update stage verified bytes under the VM lock.
+# Prepare, pre-start and driver-update stage verified bytes under the host lock.
 stage_dkms_module() {
     local work=$1 hash
     install -m 0600 "$MODULE_FILE" "$work/source"
@@ -292,7 +339,7 @@ stage_dkms_module() {
 cache_dkms_module() (
     local work
     begin_boot
-    work=$(mktemp -d "$TMP_DIR/dkms.$$.XXXXXXXX")
+    work=$(mktemp -d "$DRIVER_TMP/dkms.$$.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     stage_dkms_module "$work"
     mv -T "$work" "$BOOT_STATE/dkms"
@@ -482,9 +529,12 @@ re_enroll() (
 )
 
 pve_reboot_pending() { [[ -e /run/qemu-server/$VMID.reboot ]]; }
+update_complete() {
+    [[ ! -e $BOOT_STATE/update-incomplete && ! -L $BOOT_STATE/update-incomplete ]] ||
+        fail 'driver update incomplete, keep passthrough VMs stopped and verify the loaded module before retrying'
+}
 guard() {
-    [[ ${1:-} == update || ! -e $BOOT_STATE/update-incomplete ]] ||
-        fail 'driver update incomplete, keep VM stopped and verify the loaded module before retrying'
+    update_complete
     kernel_ok; profile_ok; artifact_ok
     if [[ -d /sys/module/$MODULE ]]; then
         [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'loaded module is not the enrolled guard interface'
@@ -500,8 +550,16 @@ guard() {
         return 75
     fi
 }
+pair_available() {
+    [[ ! -e $BOOT_STATE/owner && ! -L $BOOT_STATE/owner ]] || fail 'PCI pair still assigned to a VM'
+}
+pair_owned() {
+    root_file_ok "$BOOT_STATE/owner"
+    [[ $(cat "$BOOT_STATE/owner") == "$VMID" ]] || fail "PCI pair not assigned to VM $VMID"
+}
 live() {
     guard "${1:-}"
+    pair_owned
     [[ $(owner "$GPU_BDF") == "$DRIVER" && $(owner "$HDA_BDF") == "$DRIVER" ]] || fail 'VM does not own the enrolled pair'
     [[ $(cat /sys/module/"$MODULE"/parameters/faulted) == N ]] || fail 'private driver fault latch set'
     [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'private module is not in guard mode'
@@ -650,6 +708,9 @@ handoff() {
     if compgen -G '/dev/snd/*' > /dev/null; then rc=0; fuser /dev/snd/* >/dev/null 2>&1 || rc=$?; [[ $rc == 1 ]] || fail 'sound devices busy or fuser failed'; fi
     if compgen -G '/dev/mtd*' > /dev/null; then rc=0; fuser /dev/mtd* >/dev/null 2>&1 || rc=$?; [[ $rc == 1 ]] || fail 'MTD devices busy or fuser failed'; fi
     ! awk '{print $1}' /proc/mounts | grep -q mtd || fail 'MTD filesystem mounted'
+    # Hold the claim across hooks. A failed start or a stale post-stop
+    # from another guest must never unbind the active guest's devices.
+    printf '%s\n' "$VMID" > "$BOOT_STATE/owner"
     for d in "$GPU_BDF" "$HDA_BDF"; do printf 'on\n' > "/sys/bus/pci/devices/$d/power/control"; done
     unbind_device "$HDA_BDF"; unbind_device "$GPU_BDF"
     for d in "${AUX[@]}"; do unbind_device "$d"; done
@@ -658,6 +719,15 @@ handoff() {
 }
 restore_native() {
     kernel_ok; stopped
+    if [[ ! -e $BOOT_STATE/owner && ! -L $BOOT_STATE/owner ]]; then
+        native_owners || fail 'missing PCI pair owner'
+        return
+    fi
+    pair_owned
+    restore_devices
+    rm -- "$BOOT_STATE/owner"
+}
+restore_devices() {
     [[ -f $BOOT_STATE/seed.conf ]] || fail 'current boot native policy missing'
     local d i override control
     for d in "$HDA_BDF" "$GPU_BDF"; do
@@ -694,15 +764,33 @@ auto_gate() {
 driver_paths() {
     sys=/sys/module/$MODULE
     pci=/sys/bus/pci/drivers/$DRIVER
-    vm_lock=/run/lock/qemu-server/lock-$VMID.conf
+}
+# All enrolled guests use this PCI pair. Check each controller without
+# selecting a guest configuration, even if the module is currently unloaded.
+controllers_idle() {
+    local state id
+    for state in "$IDISP_HOME"/vm/*/runtime; do
+        [[ -d $state ]] || continue
+        id=${state%/runtime}; id=${id##*/}
+        valid_vmid "$id" || continue
+        trusted_tree "$state" "$IDISP_HOME"
+        [[ ! -e $state/auto-attempt.json && ! -e $state/INHIBIT ]] ||
+            fail "VM $id: automatic start pending or recovery inhibited"
+        if [[ -e $state/expected-vm.conf ]]; then
+            [[ $("$CTL" identity "/run/qemu-server/$id.pid") == '0 0' && ! -e /run/qemu-server/$id.reboot ]] ||
+                fail "VM $id is running or rebooting"
+        fi
+        [[ -e $state/recovery-state.json || -L $state/recovery-state.json ]] || continue
+        root_file_ok "$state/recovery-state.json"
+        jq -e --arg boot "$BOOT_ID" '.boot==$boot and .phase=="idle" and .locked==false' \
+            "$state/recovery-state.json" >/dev/null || fail "VM $id: recovery must be idle and unlocked for this boot"
+    done
 }
 driver_idle() {
-    stopped
+    kernel_ok; profile_ok
+    pair_available
+    controllers_idle
     native_owners || fail 'all four devices must be back on native drivers'
-    [[ ! -e $STATE_DIR/auto-attempt.json && ! -e $STATE_DIR/INHIBIT ]] || fail 'automatic start pending or recovery inhibited'
-    root_file_ok "$STATE_DIR/recovery-state.json"
-    jq -e --arg boot "$BOOT_ID" '.boot==$boot and .phase=="idle" and .locked==false' \
-        "$STATE_DIR/recovery-state.json" >/dev/null || fail 'recovery must be idle and unlocked for this boot'
     native_idle >/dev/null
     codec >/dev/null
 }
@@ -718,25 +806,30 @@ driver_exchange() {
     mv -T --exchange --no-copy -- "$1" "$2"
 }
 driver_update() (
-    local option=$1 sys pci vm_lock vmfd running old_hash stage pin freq p src was_loaded=0
+    local option=$1 sys pci running old_hash stage pin freq p src was_loaded=0 reload=0
     driver_paths
-    # PVE holds this same flock through pre-start. Never invoke qm under it.
-    root_file_ok "$vm_lock"
-    exec {vmfd}<"$vm_lock"
-    flock -n "$vmfd" || fail 'PVE VM configuration is busy'
+    driver_lock -n
     kernel_resolve
-    [[ $MODULE_ORIGIN == dkms-boot ]] || fail "driver-update requires dkms-boot, found $MODULE_ORIGIN"
-    running=$RUNNING_KERNEL old_hash=$MODULE_HASH
-    guard update
     driver_idle
-    root_file_ok "$BOOT_STATE/seed.conf"
-    read_seed
-    if [[ -d $sys ]]; then
-        driver_loaded_ok
-        was_loaded=1
+    if [[ $MODULE_ORIGIN == dkms-installed ]]; then
+        update_complete
+        [[ ! -d $sys ]] || fail 'loaded driver has no verified boot selection'
+        printf 'Verified %s. No boot selection yet, driver will be selected on first use.\n' "$MODULE_FILE"
+        exit 0
+    fi
+    running=$RUNNING_KERNEL old_hash=$MODULE_HASH
+    artifact_ok
+    # A failed reload can leave no module. Verify a successful load on
+    # retry before letting any guest use the replacement.
+    if [[ -d $sys ]]; then was_loaded=1; fi
+    if (( was_loaded )) || [[ -e $BOOT_STATE/update-incomplete && -e $BOOT_STATE/seed.conf ]]; then
+        root_file_ok "$BOOT_STATE/seed.conf"
+        read_seed
+        if (( was_loaded )); then driver_loaded_ok; fi
+        reload=1
     fi
     dkms_candidate "$running"
-    stage=$(mktemp -d "$TMP_DIR/driver.$$.XXXXXXXX")
+    stage=$(mktemp -d "$DRIVER_TMP/driver.$$.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
     trap 'exit 130' HUP INT TERM
     stage_dkms_module "$stage"
@@ -745,7 +838,9 @@ driver_update() (
     src=$(modinfo -F srcversion "$MODULE_FILE")
     [[ -n $src && $(modinfo -F name "$MODULE_FILE") == "$MODULE" ]] || fail 'target module identity missing'
     printf 'Current boot SHA256: %s\nTarget SHA256: %s\nTarget srcversion: %s\n' "$old_hash" "$MODULE_HASH" "$src"
-    if [[ $old_hash == "$MODULE_HASH" && ! -e $BOOT_STATE/update-incomplete ]]; then
+    if [[ -e $BOOT_STATE/update-incomplete || -L $BOOT_STATE/update-incomplete ]]; then
+        root_file_ok "$BOOT_STATE/update-incomplete"
+    elif [[ $old_hash == "$MODULE_HASH" ]]; then
         echo 'idisp: boot selection already current, nothing changed'
         exit 0
     fi
@@ -762,32 +857,35 @@ driver_update() (
         echo 'idisp: preflight passed, no module or selection changed'
         exit 0
     fi
-    guard update
     driver_idle
     # A crash or failed reload must not let an unverified module reach handoff.
     printf '%s\n' "$MODULE_HASH" > "$BOOT_STATE/update-incomplete"
-    trap 'echo "idisp: update incomplete. Keep VM $VMID stopped and inspect the module before retrying." >&2' ERR
+    trap 'echo "idisp: update incomplete. Keep passthrough VMs stopped and inspect the module before retrying." >&2' ERR
     if (( was_loaded )); then
         module_unused "$sys" "$pci"
         rmmod "$MODULE"
+    else
+        [[ ! -d $sys ]] || fail 'driver loaded during update'
     fi
-    load_module "$sys"
-    driver_loaded_ok
-    for p in gpu_opens hda_opens real_reset_passes unexpected_notifies; do
-        [[ $(cat "$sys/parameters/$p") == 0 ]] || fail 'unexpected activity after private reload'
-    done
+    if (( reload )); then
+        load_module "$sys"
+        driver_loaded_ok
+        for p in gpu_opens hda_opens real_reset_passes unexpected_notifies; do
+            [[ $(cat "$sys/parameters/$p") == 0 ]] || fail 'unexpected activity after private reload'
+        done
+    fi
     driver_idle
     driver_exchange "$BOOT_STATE/dkms" "$stage"
     rm -- "$BOOT_STATE/update-incomplete"
     trap - ERR
-    printf 'idisp: dkms-boot now uses %s. VM %s remains stopped.\n' "$src" "$VMID"
+    printf 'idisp: host boot selection now uses %s\n' "$src"
 )
 
 # DKMS can leave a progress timer running after it exits. Only the caller
-# should hold the VM and source locks during the transaction.
+# should hold the temporary directory and source locks during the transaction.
 dkms_transaction() (
     exec 7<&-
-    if [[ -n ${adminfd:-} ]]; then exec {adminfd}<&-; fi
+    if [[ -n ${tmpfd:-} ]]; then exec {tmpfd}<&-; fi
     dkms "$@"
 )
 
@@ -796,7 +894,7 @@ dkms_step() {
     shift
     if dkms_transaction "$@" >> "$log" 2>&1; then return 0; else rc=$?; fi
     tail -n 20 "$log" >&2
-    printf 'idisp: dkms %s failed (exit %d). See %s/dkms\n' "$1" "$rc" "$SNAP_DIR" >&2
+    printf 'idisp: dkms %s failed (exit %d). See %s/dkms\n' "$1" "$rc" "$DRIVER_DIR/snapshots" >&2
     return "$rc"
 }
 
@@ -804,17 +902,19 @@ dkms_step() {
 # through the DKMS transaction, including cleanup after a successful remove.
 dkms_source_lock() {
     command -v dkms >/dev/null || fail 'install the dkms package first'
-    [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || fail 'invalid DKMS version'
-    dkms_roots
     mkdir -p -m 0755 "$IDISP_HOME/src"
     trusted_tree "$IDISP_HOME/src" "$IDISP_HOME"
+    exec 7<"$IDISP_HOME/src"; flock -n "$1" 7 || fail 'DKMS source registration busy'
+}
+dkms_source_check() {
+    [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || fail 'invalid DKMS version'
+    dkms_roots
     trusted_tree "$DKMS_SOURCE_ROOT" "$DKMS_SOURCE_ROOT"
-    exec 7<"$IDISP_HOME/src"; flock -n 7 || fail 'DKMS source registration busy'
 }
 
 dkms_remove() (
     local version=$1 destination link registration
-    dkms_source_lock "$version"
+    dkms_source_check "$version"
     destination=$IDISP_HOME/src/pve-idisp-guard-$version
     link=$DKMS_SOURCE_ROOT/pve-idisp-guard-$version
     registration=$DKMS_ROOT/$version
@@ -855,13 +955,13 @@ dkms_install() (
     [[ -d $1 ]] || fail 'source root required'
     source_root=$(readlink -f -- "$1")
     version=$(cat "$source_root/VERSION")
-    dkms_source_lock "$version"
+    dkms_source_check "$version"
     destination=$IDISP_HOME/src/pve-idisp-guard-$version
     link=$DKMS_SOURCE_ROOT/pve-idisp-guard-$version
     [[ ! -e $link && ! -L $link && ! -e $destination && ! -L $destination &&
        ! -e $DKMS_ROOT/$version && ! -L $DKMS_ROOT/$version ]] ||
-        fail "DKMS source already exists; inspect dkms-status before using dkms-remove $VMID $version"
-    record=$(mktemp -d "$TMP_DIR/dkms.$$.XXXXXXXX")
+        fail "DKMS source already exists; inspect dkms-status before using dkms-remove $version"
+    record=$(mktemp -d "$DRIVER_TMP/dkms.$$.XXXXXXXX")
     trap 'archive_record dkms "$record"' EXIT
     source=$record/source
     install -d -m 0755 "$source" "$source/src/driver" "$source/packaging"
@@ -888,7 +988,7 @@ dkms_install() (
     [[ $(modinfo -F version "$MODULE_FILE") == "$version" ]] ||
         fail "installed module version does not match $version"
     dkms status -m pve-idisp-guard | tee "$record/status.txt"
-    printf 'Verified DKMS installation. Logs: %s/dkms\n' "$SNAP_DIR"
+    printf 'Verified DKMS installation. Logs: %s/dkms\n' "$DRIVER_DIR/snapshots"
 )
 api_config() { pvesh get "/nodes/$(basename "$(readlink -f /etc/pve/local)")/qemu/$VMID/config" --output-format json; }
 install_hook() {
@@ -912,52 +1012,84 @@ load_admin_config() {
         load_config "$1" raw
     fi
 }
+dkms_status() {
+    local sys pci installed registrations
+    driver_paths
+    driver_lock -s
+    registrations=$(dkms status -m pve-idisp-guard)
+    if [[ -n $registrations ]]; then printf '%s\n' "$registrations"; fi
+    printf 'Running kernel: %s\n' "$RUNNING_KERNEL"
+    if installed=$(modinfo -k "$RUNNING_KERNEL" -n "$MODULE" 2>/dev/null); then
+        printf 'Installed module: %s\nInstalled version: %s\n' "$installed" "$(modinfo -F version "$installed")"
+    else
+        installed=
+        echo 'Installed module: none'
+    fi
+    if [[ -d $sys ]]; then
+        printf 'Loaded version: %s\nLoaded srcversion: %s\n' "$(cat "$sys/version")" "$(cat "$sys/srcversion")"
+    else
+        echo 'Loaded module: none'
+    fi
+    if [[ -z $installed && -z $registrations && ! -e $BOOT_STATE/dkms && ! -L $BOOT_STATE/dkms ]]; then
+        echo 'Selection source: none'
+    else
+        kernel_resolve
+        printf 'Selection source: %s\nSelected version: %s\nSelected artifact: %s\nSelected hash: %s\n' \
+            "$MODULE_ORIGIN" "$(modinfo -F version "$MODULE_FILE")" "$MODULE_FILE" "$MODULE_HASH"
+    fi
+    update_complete
+}
+driver_main() (
+    local action=$1 arg=${2:-} driverfd tmpfd
+    case $action in
+        dkms-install) [[ $# == 2 ]] || fail 'usage: idisp-ctl dkms-install SOURCE_ROOT' ;;
+        dkms-status) [[ $# == 1 ]] || fail 'usage: idisp-ctl dkms-status' ;;
+        dkms-remove) [[ $# == 2 ]] || fail 'usage: idisp-ctl dkms-remove VERSION' ;;
+        driver-update) [[ $# == 1 || ( $# == 2 && $arg == --check ) ]] ||
+            fail 'usage: idisp-ctl driver-update [--check]' ;;
+    esac
+    load_driver
+    init_driver_dirs
+    export TMPDIR=$DRIVER_TMP
+    case $action in
+        dkms-install|dkms-remove) dkms_source_lock -x ;;
+        dkms-status|driver-update) dkms_source_lock -s ;;
+    esac
+    case $action in
+        dkms-install) use_tmp_dir "$DRIVER_TMP"; dkms_install "$arg" ;;
+        dkms-status) dkms_status ;;
+        dkms-remove) dkms_remove "$arg" ;;
+        driver-update) driver_update "$arg" ;;
+    esac
+)
 admin_main() (
     require_root
+    case ${1:-} in
+        dkms-install|dkms-status|dkms-remove|driver-update) driver_main "$@"; return ;;
+    esac
     [[ $# -ge 2 ]] || { echo 'usage: idisp-ctl ACTION CONFIG [ARG]' >&2; exit 2; }
-    local action=$1 arg=${3:-} adminfd tmpfd
+    local action=$1 arg=${3:-} adminfd tmpfd driverfd
     load_admin_config "$2"
+    if [[ $action == prepare ]]; then init_dirs; fi
     case $action in
-        dkms-install|prepare) init_dirs ;;
+        re-enroll|prepare) use_tmp_dir ;;
     esac
     case $action in
-        driver-update|dkms-install|re-enroll|prepare) use_tmp_dir ;;
-    esac
-    case $action in
-        driver-update|dkms-install|dkms-remove|re-enroll|prepare|activate)
+        re-enroll|prepare|activate)
             exec {adminfd}<"$STATE_DIR"
             flock -n "$adminfd" || fail 'another administration operation is running' ;;
     esac
     case $action in
-        check|prepare|activate|enable) kernel_resolve ;;
+        prepare) driver_lock -n; update_complete; pair_available; kernel_resolve ;;
+        activate) driver_lock -s; update_complete; pair_available; kernel_resolve ;;
+        check|enable) driver_lock -s; kernel_resolve ;;
     esac
     unit=pve-idisp-recover@$VMID.service
     check_stopped_native() { kernel_ok; profile_ok; stopped; native_owners || fail 'native owners required'; }
     case $action in
-        driver-update)
-            [[ $# == 2 || ( $# == 3 && $arg == --check ) ]] ||
-                fail 'usage: idisp-ctl driver-update CONFIG [--check]'
-            driver_update "$arg"
-            ;;
         re-enroll)
             [[ $# == 2 ]] || fail 'usage: idisp-ctl re-enroll CONFIG'
             re_enroll
-            ;;
-        dkms-install)
-            [[ $# == 3 ]] || fail 'usage: idisp-ctl dkms-install CONFIG SOURCE_ROOT'
-            dkms_install "$arg"
-            ;;
-        dkms-status)
-            command -v dkms >/dev/null || fail 'dkms is not installed'
-            dkms status -m pve-idisp-guard
-            kernel_resolve
-            printf 'Selection source: %s\nSelected kernel: %s\nSelected artifact: %s\nSelected hash: %s\n' "$MODULE_ORIGIN" "$RUNNING_KERNEL" "$MODULE_FILE" "$MODULE_HASH"
-            printf 'DKMS module for selected kernel: '
-            modinfo -k "$RUNNING_KERNEL" -n "$MODULE" || true
-            ;;
-        dkms-remove)
-            [[ $# == 3 ]] || fail 'usage: idisp-ctl dkms-remove CONFIG VERSION'
-            dkms_remove "$arg"
             ;;
         check)
             kernel_ok; profile_ok
@@ -976,6 +1108,8 @@ admin_main() (
             [[ $CONFIG == "$IDISP_HOME/config/$VMID.conf" ]] || fail 'configuration path and VMID must match'
             [[ -s $BOOT_STATE/seed.conf && $MODULE_ORIGIN == dkms-boot ]] || fail 'run prepare for this boot first'
             [[ ! -e $STATE_DIR/expected-vm.conf ]] || fail 'VM already enrolled'
+            # PVE may already hold its configuration lock while waiting for a hook.
+            exec {driverfd}<&-
             local before after gpu hda args digest channel hook_id
             before=$(api_config)
             jq -e 'has("lock") | not' <<< "$before" >/dev/null || fail 'PVE VM configuration lock present'
@@ -1001,6 +1135,7 @@ admin_main() (
         enable)
             [[ $CONFIG == "$IDISP_HOME/config/$VMID.conf" ]] || fail 'configuration path and VMID must match'
             guard
+            exec {driverfd}<&-
             systemctl daemon-reload
             systemctl enable --now "$unit"
             ;;
@@ -1032,10 +1167,12 @@ admin_main() (
 runtime_main() {
     require_root
     [[ ${1:-} == --config && $# -ge 3 ]] || { echo 'usage: idisp-ctl --config FILE ACTION [ARG]' >&2; exit 2; }
-    action=$3; arg=${4:-}
+    local action=$3 arg=${4:-} driverfd
+    load_config "$2" raw
     case $action in
-        cleanup-temporary|expire-attempts) load_config "$2" raw ;;
-        *) load_config "$2" ;;
+        cleanup-temporary|expire-attempts) ;;
+        restore) driver_lock; kernel_resolve ;;
+        *) driver_lock -s; kernel_resolve ;;
     esac
     case $action in
         cleanup-temporary) cleanup_temporary ;;
@@ -1056,7 +1193,8 @@ runtime_main() {
             attempt_tmp=$(mktemp "$STATE_DIR/auto-attempt.json.tmp.$$.XXXXXX")
             jq -n --arg token "$arg" --argjson pid "$launcher_pid" --argjson start "$launcher_start" '{launcher_pid:$pid,launcher_start:$start,stop_token:$token}' > "$attempt_tmp"
             mv -T "$attempt_tmp" "$STATE_DIR/auto-attempt.json"
-            exec {tmpfd}<&-
+            # qm start calls pre-start, which takes the exclusive host lock.
+            exec {tmpfd}<&- {driverfd}<&-
             trap 'rm -f -- "$STATE_DIR/auto-attempt.json"' EXIT
             result=0; qm start "$VMID" || result=$?
             if (( result != 0 )) && [[ -f $STATE_DIR/auto-cancelled && $(cat "$STATE_DIR/auto-cancelled") == "$arg" ]]; then exit 75; fi
@@ -1069,7 +1207,7 @@ runtime_main() {
 hook_main() (
     require_root
     [[ $# == 3 ]] || exit 2
-    load_config "$1"
+    load_config "$1" raw
     [[ $2 == "$VMID" ]] || exit 2
     [[ $3 =~ ^[a-z-]+$ ]] || fail 'invalid hook phase'
     case $3 in
@@ -1077,7 +1215,9 @@ hook_main() (
         post-pci-prepare|pre-stop) return 0 ;;
         *) printf 'idisp: advisory hook phase %s\n' "$3"; return 0 ;;
     esac
-    local phase=$3 run logfd tmpfd
+    local phase=$3 run logfd tmpfd driverfd
+    driver_lock
+    kernel_resolve
     use_tmp_dir
     run=$(mktemp -d "$TMP_DIR/hook.$$.XXXXXXXX")
     trap 'if (( $? != 0 )); then kernel_log_tail "$run/dmesg.txt" || true; fi
@@ -1088,8 +1228,8 @@ hook_main() (
     exec {logfd}>&-
     case $3 in
         pre-start)
-            auto_gate; guard
-            trap 'result=$?; trap - ERR; "$CTL" --config "$CONFIG" restore > "$run/restore-after-refusal.txt" 2>&1 || true; exit "$result"' ERR
+            auto_gate; guard; pair_available
+            trap 'result=$?; trap - ERR; (restore_native) > "$run/restore-after-refusal.txt" 2>&1; exit "$result"' ERR
             handoff
             auto_gate
             trap - ERR

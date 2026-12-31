@@ -2,13 +2,13 @@
 
 [English](uninstall.md) · [返回 README](../README.zh-CN.md)
 
-以 root 身份在宿主机的 Bash 中执行，示例中的 `200` 和 `0.7.0` 请替换为实际 VMID 和要卸载的版本号
+以 root 身份在宿主机的 Bash 中执行，示例中的 `200` 和 `0.7.1` 请替换为实际 VMID 和要卸载的版本号
 
 仅卸载指定版本的驱动时执行第 1 节，完整卸载项目时从第 2 节开始
 
 ## 1. 卸载指定版本的驱动
 
-`dkms-remove` 会从宿主机的**所有内核**卸载指定版本，VMID 仅用于选择配置
+`dkms-remove` 会从宿主机的**所有内核**卸载指定版本，无需 VM 配置
 
 先检查已安装的版本，确认所有 VM 在当前内核和备用内核上都不再依赖该版本
 
@@ -20,16 +20,16 @@ dkms status -m pve-idisp-guard
 卸载指定版本并核对剩余登记
 
 ```bash
-idisp-ctl dkms-remove 200 0.7.0
+idisp-ctl dkms-remove 0.7.1
 dkms status -m pve-idisp-guard
 ```
 
 卸载时会删除该版本的 DKMS 登记、编译产物和以下两项
 
-- 源码副本 `/opt/pve-idisp-guard/src/pve-idisp-guard-0.7.0`
-- 软链接 `/usr/src/pve-idisp-guard-0.7.0`
+- 源码副本 `/opt/pve-idisp-guard/src/pve-idisp-guard-0.7.1`
+- 软链接 `/usr/src/pve-idisp-guard-0.7.1`
 
-Git 仓库、其他版本、VM 配置和本次启动的驱动缓存均保留，若仍需使用本项目，重启前请确认目标内核有可用的 `installed` 版本
+Git 仓库、其他版本、VM 配置和宿主机本次启动的驱动缓存均保留，若仍需使用本项目，重启前请确认目标内核有可用的 `installed` 版本
 
 ## 2. 完整卸载前解除 VM 关联
 
@@ -78,7 +78,7 @@ readlink /var/lib/vz/snippets/pve-idisp-guard-200.sh | grep -Fx '/opt/pve-idisp-
 
 ## 3. 清理宿主机
 
-仅当所有 VM 已解除关联，且宿主机不再需要本项目时执行，保留最后一台 VM 的配置和控制工具直到所有 DKMS 版本清理完成
+仅当所有 VM 已解除关联，且宿主机不再需要本项目时执行，清理所有 DKMS 版本后再删除控制工具
 
 确认没有设备绑定到私有驱动、模块引用数为零，若卸载失败立即停止，不要强制卸载
 
@@ -97,10 +97,10 @@ dkms status -m pve-idisp-guard
 ls -l /opt/pve-idisp-guard/src/ /usr/src/
 ```
 
-对清单中的每个版本分别执行，示例为 0.7.0，最后确认没有剩余登记、源码副本或项目版本链接
+对清单中的每个版本分别执行，示例为 0.7.1，最后确认没有剩余登记、源码副本或项目版本链接
 
 ```bash
-idisp-ctl dkms-remove 200 0.7.0
+idisp-ctl dkms-remove 0.7.1
 dkms status -m pve-idisp-guard
 ls -la /opt/pve-idisp-guard/src/
 find /usr/src -maxdepth 1 -name 'pve-idisp-guard-*' -ls
@@ -117,11 +117,12 @@ systemctl list-units --all 'pve-idisp-recover@*.service'
     find /opt/pve-idisp-guard/src -mindepth 1 -maxdepth 1 -print -quit | diff - /dev/null
     readlink /usr/sbin/idisp-ctl | grep -Fx '/opt/pve-idisp-guard/bin/idisp-ctl'
     readlink /usr/lib/systemd/system/pve-idisp-recover@.service | grep -Fx '/opt/pve-idisp-guard/systemd/pve-idisp-recover@.service'
+    readlink /usr/share/bash-completion/completions/idisp-ctl | grep -Fx '/opt/pve-idisp-guard/bin/idisp-ctl.bash'
     test ! -L /opt/pve-idisp-guard
     if mountpoint -q /opt/pve-idisp-guard; then exit 1; fi
     unlink /usr/sbin/idisp-ctl
     unlink /usr/lib/systemd/system/pve-idisp-recover@.service
-    rm -f -- /usr/share/bash-completion/completions/idisp-ctl
+    unlink /usr/share/bash-completion/completions/idisp-ctl
     rm -rf --one-file-system -- /opt/pve-idisp-guard
     systemctl daemon-reload
 )

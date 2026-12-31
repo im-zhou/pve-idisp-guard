@@ -6,7 +6,7 @@ source runtime/idisp-functions.sh
 IDISP_HOME=$(mktemp -d "$PWD/build/cli.XXXXXXXX")
 trap 'rm -rf -- "$IDISP_HOME"' EXIT
 dir=$IDISP_HOME/config
-mkdir -m 700 "$dir"
+mkdir -m 700 "$dir" "$IDISP_HOME/driver"
 require_root() { :; }
 stat() { if [[ $1 == -c && $2 == %u ]]; then echo 0; else command stat "$@"; fi; }
 systemctl() { printf '%s %s\n' "$*" "$CONFIG"; }
@@ -70,15 +70,28 @@ echo 'touch "$IDISP_HOME/unexpected"' > "$dir/105.conf"
 [[ $(suggest status '') == $'100\n102\n105\n107\n200\n999999' ]]
 [[ $(suggest check 999) == 999999 && -z $(suggest status 8) ]]
 [[ $(suggest status "$IDISP_HOME/cust") == "$IDISP_HOME/custom config" ]]
-[[ $(suggest dkms-install 102 "$IDISP_HOME/sour") == "$IDISP_HOME/source tree" ]]
+mkdir -p "$IDISP_HOME/src/pve-idisp-guard-1.2.3"
+[[ $(suggest dkms-install "$IDISP_HOME/sour") == "$IDISP_HOME/source tree" ]]
+[[ $(suggest dkms-remove 1) == 1.2.3 && -z $(suggest dkms-status '') ]]
+[[ -z $(suggest driver-update 10) && -z $(suggest dkms-install 102 '') ]]
 [[ $(suggest sta) == status && $(suggest help dri) == driver-update ]]
 [[ $(suggest --) == $'--help\n--version' && $(suggest -v) == -v && $(suggest --v) == --version ]]
 [[ $(suggest status --) == --help && -z $(suggest status -v) ]]
-[[ $(suggest driver-update 102 --) == --check && $(suggest activate 102 --) == --replace-hook ]]
+[[ $(suggest driver-update --c) == --check && $(suggest activate 102 --) == --replace-hook ]]
 [[ $(suggest unlock "$dir/102.conf" --) == --reset-budget ]]
 [[ -z $(suggest hook '') && -z $(suggest status 102 '') ]]
-build/idisp-ctl help | awk '$2 == "CONFIG" { print $1 }' | sort > "$IDISP_HOME/actions"
+build/idisp-ctl help | awk '$2 == "CONFIG" || $1 ~ /^(dkms-|driver-update)/ { print $1 }' | sort > "$IDISP_HOME/actions"
 suggest help '' | sort | cmp - "$IDISP_HOME/actions"
+# Driver operations must reject extra positional arguments before reading any VM files.
+for args in 'dkms-install 102 .' 'dkms-status 102' 'dkms-remove 102 1.2.3' \
+            'driver-update 102' 'driver-update 102 --check' 'driver-update --bad'; do
+    set +e
+    ( set -e; admin_main $args ) > "$IDISP_HOME/out" 2> "$IDISP_HOME/error"
+    rc=$?
+    set -e
+    [[ $rc != 0 && ! -s $IDISP_HOME/out ]]
+    grep -F 'usage: idisp-ctl' "$IDISP_HOME/error" >/dev/null
+done
 echo 'VMID, explicit path and Bash completion checks passed'
 
 # Fresh enrollment and the generated hook run against a fake PVE layout.

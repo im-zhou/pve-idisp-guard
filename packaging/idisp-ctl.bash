@@ -13,6 +13,23 @@ _idisp_ctl() {
         mapfile -t COMPREPLY < <(compgen -W "$actions" -- "$cur")
     elif [[ " $actions " != *" $action "* ]]; then
         return 0
+    elif [[ $action == dkms-* || $action == driver-update ]]; then
+        (( COMP_CWORD == 2 )) || return 0
+        options='-h --help'
+        if [[ $action == driver-update ]]; then options="--check $options"; fi
+        if [[ $cur == -* || $action == driver-update ]]; then
+            mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
+        elif [[ $action == dkms-install ]]; then
+            compopt -o filenames
+            mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+        elif [[ $action == dkms-remove ]]; then
+            for file in /opt/pve-idisp-guard/src/pve-idisp-guard-"$cur"*; do
+                [[ -d $file && ! -L $file ]] || continue
+                id=${file##*/pve-idisp-guard-}
+                [[ $id =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]] || continue
+                COMPREPLY+=("$id")
+            done
+        fi
     elif (( COMP_CWORD == 2 )); then
         if [[ $cur == -* ]]; then
             mapfile -t COMPREPLY < <(compgen -W '-h --help' -- "$cur")
@@ -32,11 +49,6 @@ _idisp_ctl() {
         case $action in
             activate) options=--replace-hook ;;
             unlock) options=--reset-budget ;;
-            driver-update) options=--check ;;
-            dkms-install)
-                compopt -o filenames
-                mapfile -t COMPREPLY < <(compgen -d -- "$cur")
-                return 0 ;;
             *) return 0 ;;
         esac
         mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
