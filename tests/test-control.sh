@@ -24,6 +24,9 @@ check admin dkms-status
 check admin dkms-remove 0.4.0-rc4
 check admin driver-update
 check admin driver-update --check
+check admin driver-update --force
+check admin driver-update --force --check
+check admin driver-update --check --force
 for action in kernel-auto kernel-approve kernel-status rollback; do
     if build/idisp-ctl-test "$action" /fixture/guest.conf 2>/dev/null; then exit 1; fi
 done
@@ -45,7 +48,7 @@ done
 grep -F -- '--config FILE [--unlock [--reset-budget]]' "$dir/idisp-daemon.help" >/dev/null
 rc=0; build/idisp-daemon > "$dir/out" 2> "$dir/error" || rc=$?
 [[ $rc == 2 && ! -s $dir/out && -s $dir/error ]]
-grep -F 'driver-update [--check]' "$dir/idisp-ctl.help" >/dev/null
+grep -F 'driver-update [--force] [--check]' "$dir/idisp-ctl.help" >/dev/null
 grep -F '/opt/pve-idisp-guard/config/<VMID>.conf' "$dir/idisp-ctl.help" >/dev/null
 build/idisp-ctl | cmp - "$dir/idisp-ctl.help"
 for action in dkms-install dkms-status dkms-remove driver-update; do

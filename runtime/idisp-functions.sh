@@ -72,9 +72,12 @@ driver_lock() {
     flock "$@" "$driverfd" || fail 'host driver busy'
 }
 root_file_ok() {
-    [[ -f $1 && ! -L $1 && $(stat -c %u "$1") == 0 ]] || fail 'untrusted file owner or type'
+    [[ ! -L $1 ]] || fail "refusing symbolic link: $1"
+    [[ -e $1 ]] || fail "missing file: $1"
+    [[ -f $1 ]] || fail "not a regular file: $1"
+    [[ $(stat -c %u "$1") == 0 ]] || fail "file is not owned by root: $1"
     local permissions; permissions=$(stat -c %a "$1")
-    (( (8#$permissions & 8#022) == 0 )) || fail 'trusted file is writable by group/others'
+    (( (8#$permissions & 8#022) == 0 )) || fail "file is writable by group/others: $1"
 }
 dkms_roots() {
     DKMS_ROOT=/var/lib/dkms/pve-idisp-guard
@@ -99,6 +102,11 @@ use_tmp_dir() {
     flock -s "$tmpfd"
 }
 
+unsafe_tree_entry() {
+    find "$1" -xdev \( ! -uid "$EUID" -o -perm /022 -o \
+        ! \( -type d -o \( -type f -links 1 \) \) \) -print -quit
+}
+
 # cleanup_work supplies a trusted VM or host directory and the mount list.
 remove_idle_temp() {
     local entry=$1 owner=$2 unsafe parent errors rc=0
@@ -113,8 +121,7 @@ remove_idle_temp() {
         [[ $mounts != *$'\n'"$parent"$'\n'* ]] || return 0
         parent=${parent%/*}
     done
-    unsafe=$(find "$entry" -xdev \( ! -uid "$EUID" -o -perm /022 -o \
-        ! \( -type d -o \( -type f -links 1 \) \) \) -print -quit)
+    unsafe=$(unsafe_tree_entry "$entry")
     [[ -z $unsafe ]] || return 0
     # Protect readers outside the locking protocol, including open files
     # anywhere below a work directory and processes using it as their cwd.
@@ -289,6 +296,7 @@ dkms_candidate() {
     MODULE_FILE=$file RUNNING_KERNEL=$running MODULE_ORIGIN=dkms-installed
     artifact_ok
     [[ $(modinfo -F name "$MODULE_FILE") == "$MODULE" ]] || fail 'DKMS module name differs'
+    [[ $(modinfo -F version "$MODULE_FILE") == "$version" ]] || fail "DKMS module version differs from $version"
     local parameters required
     parameters=$(modinfo -p "$MODULE_FILE")
     for required in mode confirm pin_value freq_value faulted snapshot_render_path; do
@@ -629,20 +637,39 @@ capture_native_policy() {
         done
     done
 }
+snapshot_render() {
+    local render
+    if render=$(readlink -f /dev/dri/by-path/pci-"$GPU_BDF"-render) && [[ -c $render ]]; then
+        printf '%s\n' "$render"
+    else
+        fail 'native render node missing'
+    fi
+}
 prepare_boot() (
-    local loaded=0 seed_tmp
-    trap 'if [[ $loaded == 1 && -d /sys/module/$MODULE ]]; then rmmod "$MODULE" || true; fi' EXIT
-    [[ -f $BOOT_STATE/seed.conf ]] && return
+    if [[ -e $BOOT_STATE/seed.conf || -L $BOOT_STATE/seed.conf ]]; then
+        root_file_ok "$BOOT_STATE/seed.conf"
+        return
+    fi
     kernel_ok; profile_ok; artifact_ok; stopped; native_owners || fail 'clean native state required for boot enrollment'
+    [[ ! -d /sys/module/$MODULE ]] || fail "missing $BOOT_STATE/seed.conf with driver loaded, run idisp-ctl driver-update --force"
+    local render
+    render=$(snapshot_render)
     begin_boot
+    capture_boot_state "$BOOT_STATE" "/sys/module/$MODULE" "$render"
+)
+# Both first enrollment and a forced host update sample the native devices.
+# During an update all new state stays in the staging directory until verified.
+capture_boot_state() (
+    local BOOT_STATE=$1 sys=$2 render=$3 loaded=0 seed_tmp
+    local p=$sys/parameters
+    trap 'if (( loaded )) && [[ -d $sys ]]; then unload_snapshot "$sys"; fi' EXIT
     kernel_log_tail "$BOOT_STATE/earliest-dmesg.txt"
     codec > "$BOOT_STATE/codec-before.json"
     native_idle > "$BOOT_STATE/native-engines.txt"
     capture_native_policy
-    [[ ! -e /sys/module/$MODULE ]] || fail 'private module already loaded; seed capture requires an unloaded instance'
-    local render p=/sys/module/$MODULE/parameters
-    render=$(readlink -f /dev/dri/by-path/pci-"$GPU_BDF"-render)
-    [[ -c $render ]] || fail 'native render node missing'
+    [[ ! -e $sys ]] || fail 'private module already loaded; seed capture requires an unloaded instance'
+    artifact_ok
+    modprobe vfio
     insmod "$MODULE_FILE" confirm=0x51c846a6 mode=snapshot snapshot_sample=1 "snapshot_render_path=$render"
     loaded=1
     mkdir -m 700 -p "$BOOT_STATE/snapshot-parameters"
@@ -653,28 +680,42 @@ prepare_boot() (
     if [[ $(cat "$p/mode") != snapshot || $(cat "$p/snapshot_last_result") != 0 || $(cat "$p/snapshot_samples") != 3 || $(cat "$p/snapshot_frames_advanced") != 2 ||
           $(cat "$p/snapshot_locks_acquired") != "$(cat "$p/snapshot_locks_released")" || $(cat "$p/snapshot_all_locks_released") != Y ||
           $(cat "$p/snapshot_codec_pm_put") != Y || $(cat "$p/snapshot_gpu_pm_put") != Y || $(cat "$p/snapshot_mode_config_released") != Y ]]; then
-        rmmod "$MODULE"; loaded=0; fail 'native seed capture refused'; return
+        fail 'native seed capture refused'
     fi
     local pin freq; pin=$(cat "$p/snapshot_seed_pin"); freq=$(cat "$p/snapshot_seed_freq")
-    (( (pin & 0x80000000) && !(pin & ~0xb01ff1ff) && freq == 0x8010 )) || { rmmod "$MODULE"; loaded=0; fail 'invalid native seed'; return; }
+    (( (pin & 0x80000000) && !(pin & ~0xb01ff1ff) && freq == 0x8010 )) || fail 'invalid native seed'
     seed_tmp=$(mktemp "$BOOT_STATE/seed.conf.tmp.$$.XXXXXX")
     printf 'PIN_VALUE=%s\nFREQ_VALUE=%s\n' "$pin" "$freq" > "$seed_tmp"
-    rmmod "$MODULE"; loaded=0
+    loaded=0
+    unload_snapshot "$sys"
     codec > "$BOOT_STATE/codec-after.json"
     mv -T "$seed_tmp" "$BOOT_STATE/seed.conf"
 )
-module_unused() {
-    local sys=${1:-/sys/module/$MODULE} pci=${2:-/sys/bus/pci/drivers/$DRIVER} holders bound
+module_unreferenced() {
+    local sys=$1 holders
     [[ $(cat "$sys/refcnt") == 0 ]] || fail 'private module still referenced'
     holders=$(find "$sys/holders" -mindepth 1 -maxdepth 1 -print -quit)
     [[ -z $holders ]] || fail 'private module has holders'
+}
+unload_snapshot() {
+    # Snapshot mode never registers a PCI driver.
+    [[ $(cat "$1/parameters/mode") == snapshot ]] || fail 'expected snapshot module'
+    module_unreferenced "$1"
+    rmmod "$MODULE"
+}
+module_unused() {
+    local sys=${1:-/sys/module/$MODULE} pci=${2:-/sys/bus/pci/drivers/$DRIVER} bound
+    module_unreferenced "$sys"
     bound=$(find "$pci" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]' -print -quit)
     [[ -z $bound ]] || fail 'private PCI devices still bound'
 }
 read_seed() {
+    [[ -e $BOOT_STATE/seed.conf || -L $BOOT_STATE/seed.conf ]] ||
+        fail "missing $BOOT_STATE/seed.conf, run idisp-ctl driver-update --force"
+    root_file_ok "$BOOT_STATE/seed.conf"
     pin=$(sed -n 's/^PIN_VALUE=//p' "$BOOT_STATE/seed.conf"); freq=$(sed -n 's/^FREQ_VALUE=//p' "$BOOT_STATE/seed.conf")
-    [[ $pin =~ ^[1-9][0-9]{0,9}$ && $freq == 32784 ]] || fail 'invalid seed'
-    (( (pin & 0x80000000) && !(pin & ~0xb01ff1ff) )) || fail 'invalid seed pin'
+    [[ $pin =~ ^[1-9][0-9]{0,9}$ && $freq == 32784 ]] || fail "invalid $BOOT_STATE/seed.conf, run idisp-ctl driver-update --force"
+    (( (pin & 0x80000000) && !(pin & ~0xb01ff1ff) )) || fail "invalid seed pin in $BOOT_STATE/seed.conf, run idisp-ctl driver-update --force"
 }
 load_module() {
     artifact_ok
@@ -794,56 +835,118 @@ driver_idle() {
     native_idle >/dev/null
     codec >/dev/null
 }
-driver_loaded_ok() {
-    local p=$sys/parameters src
-    src=$(modinfo -F srcversion "$MODULE_FILE")
-    [[ -n $src && $(cat "$sys/srcversion") == "$src" ]] || fail 'loaded srcversion differs from the selected module'
+driver_unloadable() {
+    local p=$sys/parameters
     [[ $(cat "$p/mode") == guard && $(cat "$p/faulted") == N ]] || fail 'expected a healthy guard module'
-    [[ $(cat "$p/pin_value") == "$pin" && $(cat "$p/freq_value") == "$freq" ]] || fail 'loaded module seed differs'
     module_unused "$sys" "$pci"
+}
+driver_loaded_ok() {
+    local p=$sys/parameters src version loaded pin freq
+    read_seed
+    version=$(modinfo -F version "$MODULE_FILE")
+    loaded=$(cat "$sys/version")
+    [[ -n $version && $loaded == "$version" ]] ||
+        fail "loaded version $loaded differs from selected $version, run idisp-ctl driver-update --force"
+    src=$(modinfo -F srcversion "$MODULE_FILE")
+    [[ -n $src && $(cat "$sys/srcversion") == "$src" ]] ||
+        fail 'loaded srcversion differs from the selected module, run idisp-ctl driver-update --force'
+    [[ $(cat "$p/pin_value") == "$pin" && $(cat "$p/freq_value") == "$freq" ]] ||
+        fail 'loaded module seed differs, run idisp-ctl driver-update --force'
+}
+driver_reload() {
+    local BOOT_STATE=$1 p
+    load_module "$sys"
+    driver_unloadable
+    driver_loaded_ok
+    for p in gpu_opens hda_opens real_reset_passes unexpected_notifies; do
+        [[ $(cat "$sys/parameters/$p") == 0 ]] || fail 'unexpected activity after private reload'
+    done
 }
 driver_exchange() {
     mv -T --exchange --no-copy -- "$1" "$2"
 }
+# The old directory is removed after the atomic exchange. Reject nested
+# mounts (including bind mounts), unsafe permissions and unexpected links.
+driver_destination_ok() {
+    local dir=$1 unsafe
+    awk -v state="$BOOT_STATE" -v boot="$DRIVER_DIR/boot" -v tmp="$DRIVER_TMP" '
+        $5 == tmp || $5 == boot || $5 == state || index($5, state "/") == 1 { mounted=1 }
+        END { exit (NR == 0 || mounted) }' /proc/self/mountinfo ||
+        fail "cannot safely replace mounted boot state: $dir"
+    if [[ -d $dir ]]; then
+        unsafe=$(unsafe_tree_entry "$dir")
+        [[ -z $unsafe ]] || fail "untrusted boot state entry: $unsafe"
+    fi
+}
 driver_update() (
-    local option=$1 sys pci running old_hash stage pin freq p src was_loaded=0 reload=0
+    local force=$1 check=$2 sys pci stage target destination src version render old_hash=none
+    local marker=$BOOT_STATE/update-incomplete pending=0 was_loaded=0 reload=0
     driver_paths
     driver_lock -n
-    kernel_resolve
+    if [[ -e $BOOT_STATE || -L $BOOT_STATE ]]; then
+        trusted_tree "$BOOT_STATE" "$IDISP_HOME"
+    fi
     driver_idle
-    if [[ $MODULE_ORIGIN == dkms-installed ]]; then
-        update_complete
-        [[ ! -d $sys ]] || fail 'loaded driver has no verified boot selection'
-        printf 'Verified %s. No boot selection yet, driver will be selected on first use.\n' "$MODULE_FILE"
-        exit 0
+    if [[ -d $sys ]]; then
+        driver_unloadable
+        was_loaded=1
     fi
-    running=$RUNNING_KERNEL old_hash=$MODULE_HASH
-    artifact_ok
-    # A failed reload can leave no module. Verify a successful load on
-    # retry before letting any guest use the replacement.
-    if [[ -d $sys ]]; then was_loaded=1; fi
-    if (( was_loaded )) || [[ -e $BOOT_STATE/update-incomplete && -e $BOOT_STATE/seed.conf ]]; then
-        root_file_ok "$BOOT_STATE/seed.conf"
-        read_seed
-        if (( was_loaded )); then driver_loaded_ok; fi
-        reload=1
+    if [[ -e $marker || -L $marker ]]; then
+        root_file_ok "$marker"
+        pending=1
+        [[ $force == 1 || $(cat "$marker") != force* ]] || fail 'incomplete forced update, retry driver-update --force'
     fi
-    dkms_candidate "$running"
+    if (( force )); then
+        # Recapture the whole record without reading a stale cache or seed.
+        render=$(snapshot_render)
+        destination=$BOOT_STATE
+    else
+        kernel_resolve
+        if [[ $MODULE_ORIGIN == dkms-installed ]]; then
+            update_complete
+            (( ! was_loaded )) || fail 'loaded driver has no verified boot selection, run idisp-ctl driver-update --force'
+            printf 'Verified %s. No boot selection yet, driver will be selected on first use.\n' "$MODULE_FILE"
+            exit 0
+        fi
+        destination=$BOOT_STATE/dkms
+        old_hash=$MODULE_HASH
+        artifact_ok
+        if (( was_loaded )); then
+            driver_loaded_ok
+            reload=1
+        elif (( pending )) && [[ -e $BOOT_STATE/seed.conf ]]; then
+            # A failed load must be retried before allowing handoff.
+            local pin freq
+            read_seed
+            reload=1
+        fi
+    fi
+    dkms_candidate "$RUNNING_KERNEL"
     stage=$(mktemp -d "$DRIVER_TMP/driver.$$.XXXXXXXX")
-    trap 'rm -rf -- "$stage"' EXIT
+    trap 'rm -rf --one-file-system -- "$stage"' EXIT
     trap 'exit 130' HUP INT TERM
-    stage_dkms_module "$stage"
-    boot_module "$stage" "$running"
+    target=$stage
+    if (( force )); then
+        target=$stage/dkms
+        mkdir "$target"
+    fi
+    stage_dkms_module "$target"
+    boot_module "$target" "$RUNNING_KERNEL"
     artifact_ok
     src=$(modinfo -F srcversion "$MODULE_FILE")
-    [[ -n $src && $(modinfo -F name "$MODULE_FILE") == "$MODULE" ]] || fail 'target module identity missing'
-    printf 'Current boot SHA256: %s\nTarget SHA256: %s\nTarget srcversion: %s\n' "$old_hash" "$MODULE_HASH" "$src"
-    if [[ -e $BOOT_STATE/update-incomplete || -L $BOOT_STATE/update-incomplete ]]; then
-        root_file_ok "$BOOT_STATE/update-incomplete"
-    elif [[ $old_hash == "$MODULE_HASH" ]]; then
+    version=$(modinfo -F version "$MODULE_FILE")
+    [[ -n $src && -n $version && $(modinfo -F name "$MODULE_FILE") == "$MODULE" ]] || fail 'target module identity missing'
+    if (( force )); then
+        echo 'idisp: force requested, will recapture native state and reload the guard'
+    else
+        printf 'Current boot SHA256: %s\n' "$old_hash"
+    fi
+    printf 'Target version: %s\nTarget SHA256: %s\nTarget srcversion: %s\n' "$version" "$MODULE_HASH" "$src"
+    if (( ! force && ! pending )) && [[ $old_hash == "$MODULE_HASH" ]]; then
         echo 'idisp: boot selection already current, nothing changed'
         exit 0
     fi
+    driver_destination_ok "$destination"
     # Exercise the exact filesystem operation before unloading anything.
     local probe
     probe=$(mktemp -d "$stage/.exchange-XXXXXXXX")
@@ -853,32 +956,41 @@ driver_update() (
         fail 'atomic directory exchange unavailable'
     fi
     rmdir "$probe/a" "$probe/b" "$probe"
-    if [[ $option == --check ]]; then
+    if (( check )); then
         echo 'idisp: preflight passed, no module or selection changed'
         exit 0
     fi
+    if (( force )); then begin_boot; fi
     driver_idle
-    # A crash or failed reload must not let an unverified module reach handoff.
-    printf '%s\n' "$MODULE_HASH" > "$BOOT_STATE/update-incomplete"
+    # Keep handoff blocked across the exchange, including a failed fresh
+    # capture. A normal retry must never reuse stale policy after --force.
+    if (( force )); then
+        printf 'force %s\n' "$MODULE_HASH" > "$stage/update-incomplete"
+        cp -- "$stage/update-incomplete" "$stage/marker"
+    else
+        printf '%s\n' "$MODULE_HASH" > "$stage/marker"
+    fi
+    mv -T -- "$stage/marker" "$marker"
     trap 'echo "idisp: update incomplete. Keep passthrough VMs stopped and inspect the module before retrying." >&2' ERR
     if (( was_loaded )); then
-        module_unused "$sys" "$pci"
+        driver_unloadable
         rmmod "$MODULE"
     else
         [[ ! -d $sys ]] || fail 'driver loaded during update'
     fi
-    if (( reload )); then
-        load_module "$sys"
-        driver_loaded_ok
-        for p in gpu_opens hda_opens real_reset_passes unexpected_notifies; do
-            [[ $(cat "$sys/parameters/$p") == 0 ]] || fail 'unexpected activity after private reload'
-        done
+    if (( force )); then
+        driver_idle
+        capture_boot_state "$stage" "$sys" "$render"
+        driver_idle
+        driver_reload "$stage"
+    elif (( reload )); then
+        driver_reload "$BOOT_STATE"
     fi
     driver_idle
-    driver_exchange "$BOOT_STATE/dkms" "$stage"
-    rm -- "$BOOT_STATE/update-incomplete"
+    driver_exchange "$destination" "$stage"
+    rm -- "$marker"
     trap - ERR
-    printf 'idisp: host boot selection now uses %s\n' "$src"
+    printf 'idisp: host boot selection now uses %s (%s)\n' "$version" "$src"
 )
 
 # DKMS can leave a progress timer running after it exits. Only the caller
@@ -1040,13 +1152,19 @@ dkms_status() {
     update_complete
 }
 driver_main() (
-    local action=$1 arg=${2:-} driverfd tmpfd
+    local action=$1 arg=${2:-} driverfd tmpfd force=0 check=0
     case $action in
         dkms-install) [[ $# == 2 ]] || fail 'usage: idisp-ctl dkms-install SOURCE_ROOT' ;;
         dkms-status) [[ $# == 1 ]] || fail 'usage: idisp-ctl dkms-status' ;;
         dkms-remove) [[ $# == 2 ]] || fail 'usage: idisp-ctl dkms-remove VERSION' ;;
-        driver-update) [[ $# == 1 || ( $# == 2 && $arg == --check ) ]] ||
-            fail 'usage: idisp-ctl driver-update [--check]' ;;
+        driver-update)
+            shift
+            for arg in "$@"; do
+                if [[ $arg == --force && $force == 0 ]]; then force=1
+                elif [[ $arg == --check && $check == 0 ]]; then check=1
+                else fail 'usage: idisp-ctl driver-update [--force] [--check]'
+                fi
+            done ;;
     esac
     load_driver
     init_driver_dirs
@@ -1059,7 +1177,7 @@ driver_main() (
         dkms-install) use_tmp_dir "$DRIVER_TMP"; dkms_install "$arg" ;;
         dkms-status) dkms_status ;;
         dkms-remove) dkms_remove "$arg" ;;
-        driver-update) driver_update "$arg" ;;
+        driver-update) driver_update "$force" "$check" ;;
     esac
 )
 admin_main() (

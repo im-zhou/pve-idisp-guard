@@ -8,27 +8,50 @@ fixture_identity() {
     if [[ -e $base/running ]]; then echo '42 123'; else echo '0 0'; fi
 }
 native_owners() { [[ ! -e $base/foreign ]]; }
-native_idle() { :; }
-codec() { :; }
+native_idle() { [[ ! ${GPU_BUSY:-} ]] || fail 'native GPU engines busy'; }
+codec() { [[ ! ${CODEC_BUSY:-} ]] || fail 'codec busy'; }
+snapshot_render() { [[ ! ${NO_RENDER:-} ]] && echo /dev/dri/fixture || fail 'native render node missing'; }
+kernel_log_tail() { : > "$1"; }
+capture_native_policy() { mkdir "$BOOT_STATE/native"; echo fresh > "$BOOT_STATE/native/policy"; }
 rmmod() {
-    [[ $1 == pve_idisp_live && $sys == "$base/live" && -d $sys ]]
+    [[ $# == 1 && $1 == pve_idisp_live && $sys == "$base/live" && -d $sys ]]
     echo unload >> "$base/actions"
     [[ ! ${REFUSE_UNLOAD:-} ]] || fail 'unload failed'
     rm -rf -- "$base/live"
 }
 modprobe() { [[ $# == 1 && $1 == vfio ]]; }
 insmod() {
-    [[ $1 == "$MODULE_FILE" && $2 == confirm=0x51c846a6 && $3 == mode=guard &&
-       $4 == pin_value=2954326295 && $5 == freq_value=32784 ]]
+    [[ $# == 5 && $1 == "$MODULE_FILE" && $2 == confirm=0x51c846a6 ]]
     [[ ! -e $sys && $sys == "$base/live" ]]
     local value p
-    value=$(cat "$MODULE_FILE")
-    echo "load $value" >> "$base/actions"
-    [[ $value != 'candidate B' || ! ${REFUSE_LOAD:-} ]] || fail 'load failed'
+    if [[ $3 == mode=snapshot ]]; then
+        [[ $4 == snapshot_sample=1 && $5 == snapshot_render_path=/dev/dri/fixture ]]
+        echo snapshot >> "$base/actions"
+    else
+        [[ $3 == mode=guard && $4 == "pin_value=$pin" && $5 == freq_value=32784 ]]
+        value=$(cat "$MODULE_FILE")
+        echo "load $value" >> "$base/actions"
+        [[ ! ${REFUSE_LOAD:-} ]] || fail 'load failed'
+    fi
     mkdir -p "$sys/holders" "$sys/parameters"
     modinfo -F srcversion "$MODULE_FILE" > "$sys/srcversion"
-    echo "$TEST_VERSION" > "$sys/version"
+    echo "${LOADED_VERSION:-$TEST_VERSION}" > "$sys/version"
     echo 0 > "$sys/refcnt"
+    if [[ $3 == mode=snapshot ]]; then
+        echo "${SNAPSHOT_REFS:-0}" > "$sys/refcnt"
+        echo snapshot > "$sys/parameters/mode"
+        echo "${SNAPSHOT_RESULT:-0}" > "$sys/parameters/snapshot_last_result"
+        echo 3 > "$sys/parameters/snapshot_samples"
+        echo 2 > "$sys/parameters/snapshot_frames_advanced"
+        echo 1 > "$sys/parameters/snapshot_locks_acquired"
+        echo 1 > "$sys/parameters/snapshot_locks_released"
+        for p in all_locks_released codec_pm_put gpu_pm_put mode_config_released; do
+            echo Y > "$sys/parameters/snapshot_$p"
+        done
+        echo 2954326294 > "$sys/parameters/snapshot_seed_pin"
+        echo 32784 > "$sys/parameters/snapshot_seed_freq"
+        return
+    fi
     echo guard > "$sys/parameters/mode"
     echo N > "$sys/parameters/faulted"
     echo "$pin" > "$sys/parameters/pin_value"

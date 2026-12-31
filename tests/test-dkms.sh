@@ -87,7 +87,7 @@ dkms() {
 modinfo() {
     case "$1 $2" in
         "-k $k") [[ ! ${EMPTY:-} ]] || return 1; echo "${LOCATION:-$base/modules/$k/updates/dkms/pve_idisp_live.ko}" ;;
-        '-F version') echo "$TEST_VERSION" ;;
+        '-F version') echo "${MODULE_VERSION-$TEST_VERSION}" ;;
         '-F name') echo "${MODNAME:-pve_idisp_live}" ;;
         '-F srcversion') sha256sum "$3" | cut -c1-24 ;;
         '-F vermagic') echo "${MAGIC:-$k} SMP modversions" ;;

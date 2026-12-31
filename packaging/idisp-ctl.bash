@@ -13,11 +13,18 @@ _idisp_ctl() {
         mapfile -t COMPREPLY < <(compgen -W "$actions" -- "$cur")
     elif [[ " $actions " != *" $action "* ]]; then
         return 0
-    elif [[ $action == dkms-* || $action == driver-update ]]; then
+    elif [[ $action == driver-update ]]; then
+        case "$COMP_CWORD:${COMP_WORDS[2]}" in
+            2:*) options='--force --check -h --help' ;;
+            3:--force) options=--check ;;
+            3:--check) options=--force ;;
+            *) return 0 ;;
+        esac
+        mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
+    elif [[ $action == dkms-* ]]; then
         (( COMP_CWORD == 2 )) || return 0
         options='-h --help'
-        if [[ $action == driver-update ]]; then options="--check $options"; fi
-        if [[ $cur == -* || $action == driver-update ]]; then
+        if [[ $cur == -* ]]; then
             mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
         elif [[ $action == dkms-install ]]; then
             compopt -o filenames

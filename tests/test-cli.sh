@@ -77,6 +77,8 @@ mkdir -p "$IDISP_HOME/src/pve-idisp-guard-1.2.3"
 [[ $(suggest sta) == status && $(suggest help dri) == driver-update ]]
 [[ $(suggest --) == $'--help\n--version' && $(suggest -v) == -v && $(suggest --v) == --version ]]
 [[ $(suggest status --) == --help && -z $(suggest status -v) ]]
+[[ $(suggest driver-update --f) == --force && $(suggest driver-update --check '') == --force ]]
+[[ $(suggest driver-update --force --) == --check && -z $(suggest driver-update --force --check '') ]]
 [[ $(suggest driver-update --c) == --check && $(suggest activate 102 --) == --replace-hook ]]
 [[ $(suggest unlock "$dir/102.conf" --) == --reset-budget ]]
 [[ -z $(suggest hook '') && -z $(suggest status 102 '') ]]
@@ -84,7 +86,8 @@ build/idisp-ctl help | awk '$2 == "CONFIG" || $1 ~ /^(dkms-|driver-update)/ { pr
 suggest help '' | sort | cmp - "$IDISP_HOME/actions"
 # Driver operations must reject extra positional arguments before reading any VM files.
 for args in 'dkms-install 102 .' 'dkms-status 102' 'dkms-remove 102 1.2.3' \
-            'driver-update 102' 'driver-update 102 --check' 'driver-update --bad'; do
+            'driver-update 102' 'driver-update 102 --check' 'driver-update --bad' \
+            'driver-update --force 102' 'driver-update --force --force' 'driver-update --check --check'; do
     set +e
     ( set -e; admin_main $args ) > "$IDISP_HOME/out" 2> "$IDISP_HOME/error"
     rc=$?

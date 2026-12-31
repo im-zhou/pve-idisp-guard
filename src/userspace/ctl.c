@@ -117,7 +117,7 @@ static const struct admin_action actions[] = {
     {HOST_REQUIRED, "dkms-install",  "SOURCE_ROOT",            "Install or upgrade the host driver from source."},
     {HOST_NONE,     "dkms-status",   "",                       "Show installed, selected and loaded drivers."},
     {HOST_REQUIRED, "dkms-remove",   "VERSION",                "Remove from all kernels and delete source."},
-    {HOST_OPTIONAL, "driver-update", "[--check]",              "Check or switch the host driver for this boot."},
+    {HOST_OPTIONAL, "driver-update", "[--force] [--check]",    "Check or switch the host driver for this boot."},
 };
 
 static void show_help(FILE *out, const struct admin_action *action)
@@ -145,7 +145,8 @@ static void show_help(FILE *out, const struct admin_action *action)
               "the VMID inside. Both activate and enable require this default path.\n"
               "Stop the VM before prepare, activate or re-enroll.\n", out);
     if (!action || !strcmp(action->name, "driver-update"))
-        fputs("Before driver-update, stop guests using the pair and wait for recovery to be idle.\n", out);
+        fputs("Before driver-update, stop guests using the pair and wait for recovery to be idle.\n"
+              "--force recaptures native state and reloads an idle driver. --check only runs preflight.\n", out);
     if (!action)
         fputs("\nExamples\n"
               "  idisp-ctl status 102\n"
