@@ -591,7 +591,6 @@ static int vfio_basic_config_write(struct vfio_pci_core_device *vdev, int pos,
 
 		if (!new_mem) {
 			vfio_pci_zap_and_down_write_memory_lock(vdev);
-			vfio_pci_dma_buf_move(vdev, true);
 		} else {
 			down_write(&vdev->memory_lock);
 		}
@@ -629,8 +628,6 @@ static int vfio_basic_config_write(struct vfio_pci_core_device *vdev, int pos,
 		*virt_cmd &= cpu_to_le16(~mask);
 		*virt_cmd |= cpu_to_le16(new_cmd & mask);
 
-		if (__vfio_pci_memory_enabled(vdev))
-			vfio_pci_dma_buf_move(vdev, false);
 		up_write(&vdev->memory_lock);
 	}
 
@@ -713,14 +710,11 @@ static void vfio_lock_and_set_power_state(struct vfio_pci_core_device *vdev,
 {
 	if (state >= PCI_D3hot) {
 		vfio_pci_zap_and_down_write_memory_lock(vdev);
-		vfio_pci_dma_buf_move(vdev, true);
 	} else {
 		down_write(&vdev->memory_lock);
 	}
 
 	vfio_pci_set_power_state(vdev, state);
-	if (__vfio_pci_memory_enabled(vdev))
-		vfio_pci_dma_buf_move(vdev, false);
 	up_write(&vdev->memory_lock);
 }
 
@@ -878,6 +872,18 @@ static int __init init_pci_cap_pcix_perm(struct perm_bits *perm)
 	return 0;
 }
 
+/* PCIe and Advanced Features config writes share the same FLR policy. */
+static int vfio_pci_config_reset(struct vfio_pci_core_device *vdev)
+{
+	if (vdev->reset_guard)
+		return vfio_pci_guarded_function_reset(vdev, VFIO_PCI_RESET_CONFIG);
+
+	vfio_pci_zap_and_down_write_memory_lock(vdev);
+	pci_try_reset_function(vdev->pdev);
+	up_write(&vdev->memory_lock);
+	return 0;
+}
+
 static int vfio_exp_config_write(struct vfio_pci_core_device *vdev, int pos,
 				 int count, struct perm_bits *perm,
 				 int offset, __le32 val)
@@ -907,19 +913,9 @@ static int vfio_exp_config_write(struct vfio_pci_core_device *vdev, int pos,
 						 &cap);
 
 		if (!ret && (cap & PCI_EXP_DEVCAP_FLR)) {
-			if (vdev->pci_ops && vdev->pci_ops->reset_guard) {
-				ret = vfio_pci_guarded_function_reset(vdev,
-						VFIO_PCI_RESET_CONFIG);
-				if (ret)
-					return ret;
-			} else {
-				vfio_pci_zap_and_down_write_memory_lock(vdev);
-				vfio_pci_dma_buf_move(vdev, true);
-				pci_try_reset_function(vdev->pdev);
-				if (__vfio_pci_memory_enabled(vdev))
-					vfio_pci_dma_buf_move(vdev, false);
-				up_write(&vdev->memory_lock);
-			}
+			ret = vfio_pci_config_reset(vdev);
+			if (ret)
+				return ret;
 		}
 	}
 
@@ -999,19 +995,9 @@ static int vfio_af_config_write(struct vfio_pci_core_device *vdev, int pos,
 						&cap);
 
 		if (!ret && (cap & PCI_AF_CAP_FLR) && (cap & PCI_AF_CAP_TP)) {
-			if (vdev->pci_ops && vdev->pci_ops->reset_guard) {
-				ret = vfio_pci_guarded_function_reset(vdev,
-						VFIO_PCI_RESET_CONFIG);
-				if (ret)
-					return ret;
-			} else {
-				vfio_pci_zap_and_down_write_memory_lock(vdev);
-				vfio_pci_dma_buf_move(vdev, true);
-				pci_try_reset_function(vdev->pdev);
-				if (__vfio_pci_memory_enabled(vdev))
-					vfio_pci_dma_buf_move(vdev, false);
-				up_write(&vdev->memory_lock);
-			}
+			ret = vfio_pci_config_reset(vdev);
+			if (ret)
+				return ret;
 		}
 	}
 
@@ -2008,45 +1994,4 @@ ssize_t vfio_pci_config_rw(struct vfio_pci_core_device *vdev, char __user *buf,
 	*ppos += done;
 
 	return done;
-}
-
-/**
- * vfio_pci_core_range_intersect_range() - Determine overlap between a buffer
- *					   and register offset ranges.
- * @buf_start:		start offset of the buffer
- * @buf_cnt:		number of buffer bytes
- * @reg_start:		start register offset
- * @reg_cnt:		number of register bytes
- * @buf_offset:	start offset of overlap in the buffer
- * @intersect_count:	number of overlapping bytes
- * @register_offset:	start offset of overlap in register
- *
- * Returns: true if there is overlap, false if not.
- * The overlap start and size is returned through function args.
- */
-bool vfio_pci_core_range_intersect_range(loff_t buf_start, size_t buf_cnt,
-					 loff_t reg_start, size_t reg_cnt,
-					 loff_t *buf_offset,
-					 size_t *intersect_count,
-					 size_t *register_offset)
-{
-	if (buf_start <= reg_start &&
-	    buf_start + buf_cnt > reg_start) {
-		*buf_offset = reg_start - buf_start;
-		*intersect_count = min_t(size_t, reg_cnt,
-					 buf_start + buf_cnt - reg_start);
-		*register_offset = 0;
-		return true;
-	}
-
-	if (buf_start > reg_start &&
-	    buf_start < reg_start + reg_cnt) {
-		*buf_offset = 0;
-		*intersect_count = min_t(size_t, buf_cnt,
-					 reg_start + reg_cnt - buf_start);
-		*register_offset = buf_start - reg_start;
-		return true;
-	}
-
-	return false;
 }

@@ -23,7 +23,7 @@ dkms_roots() { DKMS_ROOT=$base/dkms DKMS_SOURCE_ROOT=$base/usr/src; }
 dkms() {
     local v=${5:-}
     case $1 in
-        add) mkdir "$base/dkms/$v" ;;
+        add) [[ ! ${FAIL_ADD:-} ]] || return 9; mkdir "$base/dkms/$v" ;;
         build) test -f "$base/usr/src/pve-idisp-guard-$v/dkms.conf" ;;
         install) echo "$v" > "$base/installed" ;;
         status) cat "$base/installed" ;;
@@ -74,9 +74,12 @@ echo "$version" > "$dir/VERSION"
 remove_driver "$version"
 [[ ! -e $reg && ! -L $link && ! -e $dir && -f $cache ]]
 [[ -f $base/usr/src/pve-idisp-guard-9.8.7/dkms.conf && -d $base/dkms/9.8.7 ]]
-install_driver
-# Simulate an old dkms-remove that left the source and symlink behind.
-rmdir "$reg"
+# An interrupted installation must be removable even if dkms add failed.
+rc=0
+FAIL_ADD=1 install_driver > "$base/out" 2>&1 || rc=$?
+[[ $rc == 9 && ! -e $reg && -L $link && -f $dir/VERSION ]]
 remove_driver "$version"
 [[ ! -L $link && ! -e $dir && -f $base/checkout/VERSION && -f $cache ]]
+install_driver
+[[ -d $reg && -L $link && $link -ef $dir ]]
 echo 'DKMS source checks passed'

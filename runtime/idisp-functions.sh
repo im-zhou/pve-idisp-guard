@@ -5,7 +5,6 @@ umask 077
 IDISP_HOME=/opt/pve-idisp-guard
 CTL=${IDISP_CTL:-$IDISP_HOME/bin/idisp-ctl}
 DAEMON=${IDISP_DAEMON:-$IDISP_HOME/bin/idisp-daemon}
-UTIL=$CTL
 fail() { printf 'idisp: %s\n' "$*" >&2; return 1; }
 require_root() { [[ $EUID == 0 ]] || fail 'root required'; }
 valid_vmid() { [[ $1 =~ ^[1-9][0-9]{2,5}$ ]]; }
@@ -14,15 +13,15 @@ load_config() {
     [[ -f $CONFIG && ! -L $CONFIG && $(stat -c %u "$CONFIG") == 0 ]] || fail 'invalid configuration owner/type'
     local mode key value
     mode=$(stat -c %a "$CONFIG"); (( (8#$mode & 8#022) == 0 )) || fail 'configuration is writable by group/others'
-    RESTART_LIMIT=3 RESTART_WINDOW=600 BACKOFF_INITIAL=5 BACKOFF_MAX=120 STABLE_SECONDS=300 CLOSE_TIMEOUT=120 START_TIMEOUT=180
     STORAGE=local PROFILE=adlp-46a6-51c8 HISTORY_KEEP=3
-    VMID= GPU_BDF= HDA_BDF=
+    VMID= GPU_BDF=0000:00:02.0 HDA_BDF=0000:00:1f.3
     while IFS='=' read -r key value || [[ -n $key ]]; do
         [[ -z $key || $key == \#* ]] && continue
         [[ $value =~ ^[a-zA-Z0-9_./:-]+$ ]] || fail "invalid value for $key"
         case $key in
-            GATEWAY) ;; # Ignored for compatibility with older configurations.
-            VMID|HISTORY_KEEP|PROFILE|GPU_BDF|HDA_BDF|STORAGE|RESTART_LIMIT|RESTART_WINDOW|BACKOFF_INITIAL|BACKOFF_MAX|STABLE_SECONDS|CLOSE_TIMEOUT|START_TIMEOUT) printf -v "$key" '%s' "$value" ;;
+            VMID|HISTORY_KEEP|PROFILE|GPU_BDF|HDA_BDF|STORAGE) printf -v "$key" '%s' "$value" ;;
+            # The daemon owns recovery policy.
+            RESTART_LIMIT|RESTART_WINDOW|BACKOFF_INITIAL|BACKOFF_MAX|STABLE_SECONDS|CLOSE_TIMEOUT|START_TIMEOUT) ;;
             *) fail "unknown configuration key: $key" ;;
         esac
     done < "$CONFIG"
@@ -31,7 +30,6 @@ load_config() {
     VM_DIR=$IDISP_HOME/vm/$VMID
     STATE_DIR=$VM_DIR/runtime TMP_DIR=$VM_DIR/tmp SNAP_DIR=$VM_DIR/snapshots
     export TMPDIR=$TMP_DIR
-    GPU_BDF=${GPU_BDF:-0000:00:02.0} HDA_BDF=${HDA_BDF:-0000:00:1f.3}
     [[ $PROFILE == adlp-46a6-51c8 && $GPU_BDF == 0000:00:02.0 && $HDA_BDF == 0000:00:1f.3 ]] || fail 'unsupported hardware profile'
     QMP_SOCKET=$STATE_DIR/idisp-qmp
     PID_FILE=/run/qemu-server/$VMID.pid
@@ -83,17 +81,10 @@ use_tmp_dir() {
 
 # Called only for exact project names below trusted, VM-private directories.
 remove_idle_temp() {
-    local entry=$1 owner=$2 unsafe changed parent errors rc=0
+    local entry=$1 owner=$2 unsafe parent errors rc=0
     local -a paths
     [[ ! -L $entry && ( -f $entry || -d $entry ) ]] || return 0
-    if [[ $owner == legacy ]]; then
-        # Pre-lock scripts can be idle at a prompt. Only reclaim entries
-        # whose last metadata change predates this host boot.
-        changed=$(stat -c %Z "$entry")
-        [[ $changed =~ ^[0-9]+$ && $changed -lt $boot_time ]] || return 0
-    else
-        [[ ! -e /proc/$owner ]] || return 0
-    fi
+    [[ ! -e /proc/$owner ]] || return 0
     # Exclude mount points on the path and inside it, including bind mounts
     # on the same device that --one-file-system cannot detect.
     [[ $entry == "$VM_DIR/"* && $mounts != *$'\n'"$entry/"* ]] || return 0
@@ -122,29 +113,23 @@ remove_idle_temp() {
 
 cleanup_temp_files() {
     local prefix=$1.tmp entry suffix
-    for entry in "$prefix" "$prefix".*; do
+    for entry in "$prefix".*; do
         [[ -f $entry && ! -L $entry ]] || continue
         suffix=${entry#"$prefix"}
         if [[ $suffix =~ ^\.([1-9][0-9]*)\.[a-zA-Z0-9]{6}$ ]]; then
             remove_idle_temp "$entry" "${BASH_REMATCH[1]}"
-        elif [[ $2 == daemon && $suffix =~ ^\.([1-9][0-9]*)$ ]]; then
-            remove_idle_temp "$entry" "${BASH_REMATCH[1]}"
-        elif [[ $2 == shell && -z $suffix ]]; then
-            remove_idle_temp "$entry" legacy
         fi
     done
 }
 
 cleanup_temporary() (
-    local tmpfd entry name dir mounts boot_time rc=0 LC_ALL=C
+    local tmpfd entry name dir mounts rc=0 LC_ALL=C
     trusted_tree "$TMP_DIR" "$IDISP_HOME"
     trusted_tree "$STATE_DIR" "$IDISP_HOME"
     exec {tmpfd}<"$TMP_DIR"
     flock -n -E 75 "$tmpfd" || rc=$?
     if (( rc == 75 )); then echo 'idisp: temporary files busy, skipping cleanup'; exit 0; fi
     (( rc == 0 )) || exit "$rc"
-    boot_time=$(awk '$1 == "btime" { print $2 }' /proc/stat)
-    [[ $boot_time =~ ^[1-9][0-9]+$ ]] || fail 'cannot determine boot time'
     mounts=$(awk '{print $5}' /proc/self/mountinfo)
     [[ -n $mounts ]] || fail 'cannot determine mount points'
     mounts=$'\n'$mounts$'\n'
@@ -154,22 +139,20 @@ cleanup_temporary() (
         name=${entry##*/}
         if [[ $name =~ ^(boot|dkms|driver|hook|baseline|re-enroll)\.([1-9][0-9]*)\.[a-zA-Z0-9]{8}$ ]]; then
             remove_idle_temp "$entry" "${BASH_REMATCH[2]}"
-        elif [[ $name =~ ^(boot|dkms|driver|hook|baseline|re-enroll|scope|monitor)\.[a-zA-Z0-9]{8}$ ]]; then
-            remove_idle_temp "$entry" legacy
         fi
     done
-    cleanup_temp_files "$STATE_DIR/recovery-state.json" daemon
-    cleanup_temp_files "$STATE_DIR/auto-attempt.json" shell
+    cleanup_temp_files "$STATE_DIR/recovery-state.json"
+    cleanup_temp_files "$STATE_DIR/auto-attempt.json"
     for dir in "$STATE_DIR"/boot/*; do
         [[ -d $dir && ! -L $dir && ${dir##*/} =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]] || continue
         trusted_tree "$dir" "$IDISP_HOME"
-        cleanup_temp_files "$dir/seed.conf" shell
+        cleanup_temp_files "$dir/seed.conf"
     done
     trusted_tree "$SNAP_DIR/attempt" "$IDISP_HOME"
     for dir in "$SNAP_DIR"/attempt/*; do
         [[ -d $dir && ! -L $dir && ${dir##*/} =~ ^[0-9]{19}-id[a-zA-Z0-9]{6}$ ]] || continue
         trusted_tree "$dir" "$IDISP_HOME"
-        cleanup_temp_files "$dir/trigger.json" daemon
+        cleanup_temp_files "$dir/trigger.json"
     done
 )
 
@@ -317,7 +300,7 @@ cache_dkms_module() (
     printf 'idisp: selected DKMS module for %s, boot-local SHA256 %s\n' "$RUNNING_KERNEL" "$MODULE_HASH"
 )
 owner() { local p=/sys/bus/pci/devices/$1/driver; if [[ -L $p ]]; then basename "$(readlink -f "$p")"; else printf 'none\n'; fi; }
-stopped() { [[ $("$UTIL" identity "$PID_FILE") == '0 0' ]] || fail 'VM process is still present'; }
+stopped() { [[ $("$CTL" identity "$PID_FILE") == '0 0' ]] || fail 'VM process is still present'; }
 kernel_ok() {
     [[ $RUNNING_KERNEL =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$ && $(uname -r) == "$RUNNING_KERNEL" ]] ||
         fail 'invalid or changed PVE kernel release'
@@ -532,7 +515,7 @@ native_idle() {
     [[ $(printf '%s\n' "$text" | awk '/^Idle\?/ {print $2}') == $'yes\nyes\nyes\nyes\nyes' ]] || fail 'native GPU engines busy'
     printf '%s\n' "$text"
 }
-codec() { timeout 18 "$UTIL" codec "$HDA_BDF" 0x14f11f87 0x8086281c; }
+codec() { timeout 18 "$CTL" codec "$HDA_BDF" 0x14f11f87 0x8086281c; }
 codec_wait() {
     local response attempt
     for attempt in {1..12}; do
@@ -551,7 +534,7 @@ other_vm_state() {
     for conf in "${VM_CONFIG%/*}"/*.conf; do
         id=${conf##*/}; id=${id%.conf}; [[ $id == "$VMID" ]] && continue
         hash=$(sha256sum < "$conf") || return 1
-        identity=$("$UTIL" identity "/run/qemu-server/$id.pid") || return 1
+        identity=$("$CTL" identity "/run/qemu-server/$id.pid") || return 1
         printf '%s %s %s\n' "$id" "${hash%% *}" "$identity"
     done
 }
@@ -621,7 +604,6 @@ prepare_boot() (
     rmmod "$MODULE"; loaded=0
     codec > "$BOOT_STATE/codec-after.json"
     mv -T "$seed_tmp" "$BOOT_STATE/seed.conf"
-    : "$loaded"
 )
 module_unused() {
     local sys=${1:-/sys/module/$MODULE} pci=${2:-/sys/bus/pci/drivers/$DRIVER} holders bound
@@ -671,7 +653,7 @@ handoff() {
     for d in "$GPU_BDF" "$HDA_BDF"; do printf 'on\n' > "/sys/bus/pci/devices/$d/power/control"; done
     unbind_device "$HDA_BDF"; unbind_device "$GPU_BDF"
     for d in "${AUX[@]}"; do unbind_device "$d"; done
-    "$UTIL" pci-command "$GPU_BDF" clear-master
+    "$CTL" pci-command "$GPU_BDF" clear-master
     for d in "$HDA_BDF" "$GPU_BDF"; do printf '%s\n' "$DRIVER" > "/sys/bus/pci/devices/$d/driver_override"; bind_device "$d" "$DRIVER"; done
 }
 restore_native() {
@@ -683,7 +665,7 @@ restore_native() {
         [[ $(owner "$d") != "$DRIVER" ]] || unbind_device "$d"
         override=$(cat "$BOOT_STATE/native/$d/driver_override"); [[ $override != '(null)' ]] || override=
         printf '%s\n' "$override" > "/sys/bus/pci/devices/$d/driver_override"
-        [[ $(owner "$d") != none ]] || "$UTIL" pci-command "$d" memory
+        [[ $(owner "$d") != none ]] || "$CTL" pci-command "$d" memory
     done
     for i in "${!DEVICES[@]}"; do
         d=${DEVICES[i]}
@@ -700,8 +682,8 @@ auto_gate() {
     [[ -f $STATE_DIR/auto-attempt.json ]] || return 0
     local pid start expected now
     pid=$(jq -er .launcher_pid "$STATE_DIR/auto-attempt.json"); start=$(jq -er .launcher_start "$STATE_DIR/auto-attempt.json")
-    "$UTIL" descendant "$pid" "$start" || return 0
-    expected=$(jq -er .stop_token "$STATE_DIR/auto-attempt.json"); now=$("$UTIL" stop-token "$VMID")
+    "$CTL" descendant "$pid" "$start" || return 0
+    expected=$(jq -er .stop_token "$STATE_DIR/auto-attempt.json"); now=$("$CTL" stop-token "$VMID")
     if [[ $expected != "$now" || -e $STATE_DIR/INHIBIT ]]; then
         printf '%s\n' "$expected" > "$STATE_DIR/auto-cancelled"
         fail 'automatic start cancelled by operator stop'; return 75
@@ -855,7 +837,7 @@ dkms_remove() (
         if mountpoint -q -- "$destination"; then fail "mounted DKMS source: $destination"; fi
     fi
 
-    # Older releases kept both paths even after unregistering the version.
+    # A failed dkms add can leave the managed source and link without a registration.
     if [[ -e $registration || -L $registration ]]; then
         dkms_transaction remove -m pve-idisp-guard -v "$version" --all || exit $?
         [[ ! -e $registration && ! -L $registration ]] || fail 'DKMS registration still exists'
@@ -1024,7 +1006,7 @@ admin_main() (
             ;;
         disable)
             systemctl disable --now "$unit"
-            "$UTIL" action "$CONFIG" reset || true
+            "$CTL" action "$CONFIG" reset || true
             printf 'Controller disabled. Persistent QEMU arguments and PVE hook remain configured.\n'
             ;;
         unlock)
@@ -1037,7 +1019,7 @@ admin_main() (
         inhibit)
             touch "$STATE_DIR/INHIBIT"
             systemctl stop "$unit"
-            "$UTIL" action "$CONFIG" reset || true
+            "$CTL" action "$CONFIG" reset || true
             ;;
         status)
             systemctl show "$unit" -p ActiveState -p SubState -p Result
@@ -1051,29 +1033,24 @@ runtime_main() {
     require_root
     [[ ${1:-} == --config && $# -ge 3 ]] || { echo 'usage: idisp-ctl --config FILE ACTION [ARG]' >&2; exit 2; }
     action=$3; arg=${4:-}
-    if [[ $action == cleanup-temporary ]]; then
-        load_config "$2" raw
-        cleanup_temporary
-        return
-    fi
-    if [[ $action == expire-attempts ]]; then
-        load_config "$2" raw
-        prune_records attempt
-        return
-    fi
-    load_config "$2"
     case $action in
+        cleanup-temporary|expire-attempts) load_config "$2" raw ;;
+        *) load_config "$2" ;;
+    esac
+    case $action in
+        cleanup-temporary) cleanup_temporary ;;
+        expire-attempts) prune_records attempt ;;
         guard) [[ ! -e $STATE_DIR/INHIBIT ]]; guard "$arg" ;;
         live) live "$arg" ;;
         ready) stopped; native_owners ;;
         snapshot) snapshot "$arg" ;;
         health) health "$arg" ;;
         restore) restore_native ;;
-        unlock-check) guard; if [[ $("$UTIL" identity "$PID_FILE") == '0 0' ]]; then native_owners; native_idle > /dev/null; codec > /dev/null; else live; fi ;;
+        unlock-check) guard; if [[ $("$CTL" identity "$PID_FILE") == '0 0' ]]; then native_owners; native_idle > /dev/null; codec > /dev/null; else live; fi ;;
         start)
             guard; stopped; native_owners
-            [[ $("$UTIL" stop-token "$VMID") == "$arg" ]] || exit 75
-            read -r launcher_pid launcher_start < <("$UTIL" proc "$BASHPID")
+            [[ $("$CTL" stop-token "$VMID") == "$arg" ]] || exit 75
+            read -r launcher_pid launcher_start < <("$CTL" proc "$BASHPID")
             local tmpfd attempt_tmp
             use_tmp_dir
             attempt_tmp=$(mktemp "$STATE_DIR/auto-attempt.json.tmp.$$.XXXXXX")
@@ -1122,7 +1099,6 @@ hook_main() (
     esac
 
 )
-# Sourcing exposes functions for isolated tests and offline migration.
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     mode=${1:-}; [[ $# -gt 0 ]] || exit 2; shift
     case $mode in

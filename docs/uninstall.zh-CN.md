@@ -2,7 +2,7 @@
 
 [English](uninstall.md) · [返回 README](../README.zh-CN.md)
 
-以 root 身份在宿主机的 Bash 中执行，示例中的 `200` 和 `0.6.2` 请替换为实际 VMID 和要卸载的版本号
+以 root 身份在宿主机的 Bash 中执行，示例中的 `200` 和 `0.7.0` 请替换为实际 VMID 和要卸载的版本号
 
 仅卸载指定版本的驱动时执行第 1 节，完整卸载项目时从第 2 节开始
 
@@ -20,14 +20,14 @@ dkms status -m pve-idisp-guard
 卸载指定版本并核对剩余登记
 
 ```bash
-idisp-ctl dkms-remove 200 0.6.2
+idisp-ctl dkms-remove 200 0.7.0
 dkms status -m pve-idisp-guard
 ```
 
 卸载时会删除该版本的 DKMS 登记、编译产物和以下两项
 
-- 源码副本 `/opt/pve-idisp-guard/src/pve-idisp-guard-0.6.2`
-- 软链接 `/usr/src/pve-idisp-guard-0.6.2`
+- 源码副本 `/opt/pve-idisp-guard/src/pve-idisp-guard-0.7.0`
+- 软链接 `/usr/src/pve-idisp-guard-0.7.0`
 
 Git 仓库、其他版本、VM 配置和本次启动的驱动缓存均保留，若仍需使用本项目，重启前请确认目标内核有可用的 `installed` 版本
 
@@ -73,8 +73,7 @@ pvesm path local:snippets/pve-idisp-guard-200.sh
 确认无误后执行
 
 ```bash
-readlink /var/lib/vz/snippets/pve-idisp-guard-200.sh | grep -Fx '/opt/pve-idisp-guard/vm/200/runtime/hook.sh' &&
-    unlink /var/lib/vz/snippets/pve-idisp-guard-200.sh
+readlink /var/lib/vz/snippets/pve-idisp-guard-200.sh | grep -Fx '/opt/pve-idisp-guard/vm/200/runtime/hook.sh' && unlink /var/lib/vz/snippets/pve-idisp-guard-200.sh
 ```
 
 ## 3. 清理宿主机
@@ -98,10 +97,10 @@ dkms status -m pve-idisp-guard
 ls -l /opt/pve-idisp-guard/src/ /usr/src/
 ```
 
-对清单中的每个版本分别执行，示例为 0.6.2，最后确认没有剩余登记、源码副本或项目版本链接
+对清单中的每个版本分别执行，示例为 0.7.0，最后确认没有剩余登记、源码副本或项目版本链接
 
 ```bash
-idisp-ctl dkms-remove 200 0.6.2
+idisp-ctl dkms-remove 200 0.7.0
 dkms status -m pve-idisp-guard
 ls -la /opt/pve-idisp-guard/src/
 find /usr/src -maxdepth 1 -name 'pve-idisp-guard-*' -ls

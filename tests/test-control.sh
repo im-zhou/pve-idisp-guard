@@ -8,8 +8,7 @@ check() {
     local mode=$1; shift
     printf '%s\0' "$mode" "$@" > "$dir/expected"
     case $mode in
-        admin) build/idisp-ctl-test "$@" ;;
-        runtime) build/idisp-ctl-test "$@" ;;
+        admin|runtime) build/idisp-ctl-test "$@" ;;
         hook) build/idisp-ctl-test hook "$@" ;;
     esac
     cmp "$dir/expected" "$dir/actual"

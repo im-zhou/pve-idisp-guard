@@ -4,7 +4,7 @@ pve-idisp-guard addresses display audio loss after an abrupt Windows VM restart 
 
 Typical triggers include an automatic restart after a Windows blue screen (BSOD), a forced reset (`qm reset`), or a hard stop (`qm stop`) followed by a manual start.
 
-[中文说明](README.zh-CN.md) · [Installation](docs/first-install.zh-CN.md) · [Removal and cleanup](docs/uninstall.md) · [Example configuration](examples/adlp.conf) · [Validation](docs/validation.md)
+[中文说明](README.zh-CN.md) · [Installation](docs/first-install.md) · [Removal and cleanup](docs/uninstall.md) · [Example configuration](examples/adlp.conf) · [Validation](#validation)
 
 **Target** — Alder Lake-P GPU `8086:46a6` and HDA `8086:51c8` on pipe A / DDI A / DP-SST
 
@@ -19,36 +19,26 @@ DKMS is required. Validate other hardware and kernels separately.
 
 ## Operations
 
-### Help and version
-
-Both programs accept `help`, `-h` or `--help` for usage and `-v` or `--version` for the version of the executable you run. These queries require neither root nor a VM configuration.
+### Help
 
 ```sh
 idisp-ctl help
-idisp-ctl -v
-/opt/pve-idisp-guard/bin/idisp-daemon --help
-/opt/pve-idisp-guard/bin/idisp-daemon -v
 ```
 
 Running `idisp-ctl` alone also lists commands. Use `idisp-ctl help unlock` for help with a single command.
 
 ### VM management
 
-Replace VM 200 and driver version 0.6.2 with your own values. These two commands select the same VM.
+Replace VM 200 and driver version 0.7.0 with your own values.
 
 ```sh
 idisp-ctl status 200
-idisp-ctl status /opt/pve-idisp-guard/config/200.conf
 ```
-
-The VMID (100–999999, no leading zeros) must match the config file.
-
-Prefix numeric filenames with `./`. `activate` and `enable` require the default path.
 
 | Command | Purpose |
 | --- | --- |
 | `idisp-ctl dkms-status 200` | Show DKMS status and driver selection |
-| `idisp-ctl dkms-remove 200 0.6.2` | Remove this version from all host kernels, including its managed source copy and symlink |
+| `idisp-ctl dkms-remove 200 0.7.0` | Remove this version from all host kernels, including its managed source copy and symlink |
 | `journalctl -u pve-idisp-recover@200.service -n 50` | Show the last 50 log entries |
 | `idisp-ctl re-enroll 200` | Review changes with the VM stopped. Protected PCI, QEMU and hook settings must stay unchanged |
 | `idisp-ctl unlock 200` | Unlock after troubleshooting, keeping the restart count by default |
@@ -56,7 +46,7 @@ Prefix numeric filenames with `./`. `activate` and `enable` require the default 
 
 ### Driver updates
 
-Run `idisp-ctl dkms-install 200 .` from the new source directory to upgrade without removing the old version first.
+Run `idisp-ctl dkms-install 200 .` from the new version's source directory to upgrade the driver.
 
 The module takes its version from `VERSION`. Check the version installed for the running kernel with `modinfo -F version pve_idisp_live`. By default, the new driver takes effect on the next host boot.
 
@@ -83,8 +73,12 @@ For VM 200, state and history are in `/opt/pve-idisp-guard/vm/200/`. Scripts can
 
 Boot preparation and recovery snapshots each keep up to the last 256 KiB of kernel messages. Hooks save kernel messages only on failure. The `pre-stop` and `post-pci-prepare` phases create no records.
 
-Recovery checks the host boot ID, configuration hashes and process identities of other VMs against `other-vms.txt`. It no longer checks host networking. Older configurations can omit `GATEWAY`, which is now ignored.
+Recovery checks the host boot ID, configuration hashes and process identities of other VMs against `other-vms.txt`.
 
-On startup the service checks this VM's temporary work directories and unfinished state, event and seed files. If a hook, driver operation or configuration update holds the temporary directory lock, cleanup waits until the next service start. Files with a live owner PID or open handles are skipped. Legacy work directories and temporary files without a PID are eligible only if they predate the current host boot.
+On startup the service checks this VM's temporary work directories and unfinished state, event and seed files. Only names containing the owner PID and a random suffix qualify for cleanup. If a hook, driver operation or configuration update holds the temporary directory lock, cleanup waits until the next service start. Files with a live owner PID or open handles are skipped.
 
 Cleanup preserves published state and lock markers. If the check fails, startup continues and `runtime/control.log` contains the details.
+
+## Validation
+
+On Linux, run `make check` for recovery policy, configuration, CLI, hook and DKMS tests. Run `make check-integration` as root for simulated QMP events and PVE operations. Neither suite exercises physical passthrough devices.

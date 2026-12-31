@@ -7,7 +7,6 @@ JSON_C_CFLAGS ?=
 JSON_C_LIBS ?= -ljson-c
 WARNINGS = -std=c11 -Wall -Wextra -Werror -Wformat=2 -Wstrict-prototypes
 USER = src/userspace
-COMMON = $(USER)/common.c $(USER)/qmp.c $(USER)/policy.c
 HOME_DIR = /opt/pve-idisp-guard
 ROOT = $(DESTDIR)$(HOME_DIR)
 UNIT = pve-idisp-recover@.service
@@ -15,22 +14,25 @@ DESTDIR ?=
 .PHONY: all userspace check check-integration install install-control clean dist
 all: userspace
 userspace: build/idisp-daemon build/idisp-ctl
-CLI_TARGETS = build/idisp-daemon build/idisp-ctl build/idisp-daemon-test build/idisp-ctl-test
-$(CLI_TARGETS): VERSION
-$(CLI_TARGETS): override CPPFLAGS += -DIDISP_VERSION='"$(file <VERSION)"'
+DAEMONS = build/idisp-daemon build/idisp-daemon-test
+CONTROLS = build/idisp-ctl build/idisp-ctl-test
+PROGRAMS = $(DAEMONS) $(CONTROLS) build/test-policy build/test-tasks
+$(DAEMONS) $(CONTROLS): VERSION $(USER)/qmp.c
+$(DAEMONS) $(CONTROLS): override CPPFLAGS += -DIDISP_VERSION='"$(file <VERSION)"'
+$(DAEMONS): $(USER)/daemon.c $(USER)/policy.c
+$(CONTROLS): $(USER)/ctl.c
+build/idisp-ctl-test: tests/dispatch-fixture.sh
+build/idisp-ctl-test: override CPPFLAGS += -DIDISP_FUNCTIONS_PATH='"$(CURDIR)/tests/dispatch-fixture.sh"'
+build/idisp-ctl-test build/idisp-daemon-test build/test-tasks: override CPPFLAGS += -DIDISP_TESTING
+build/test-policy: tests/test-policy.c $(USER)/policy.c
+build/test-tasks: tests/test-tasks.c
+build/qmp-fixture: tests/qmp-fixture.c
 build:
 	mkdir -p build
 export TMPDIR := $(CURDIR)/build
-build/idisp-daemon: $(COMMON) $(USER)/daemon.c $(USER)/guard.h | build
-	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) $(COMMON) $(USER)/daemon.c $(LDFLAGS) $(JSON_C_LIBS) -o $@
-build/idisp-ctl: $(COMMON) $(USER)/ctl.c $(USER)/guard.h | build
-	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) $(COMMON) $(USER)/ctl.c $(LDFLAGS) $(JSON_C_LIBS) -o $@
-build/test-policy: $(COMMON) tests/test-policy.c $(USER)/guard.h | build
-	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) -I$(USER) $(COMMON) tests/test-policy.c $(LDFLAGS) $(JSON_C_LIBS) -o $@
-build/idisp-ctl-test: $(COMMON) $(USER)/ctl.c $(USER)/guard.h tests/dispatch-fixture.sh | build
-	$(CC) $(CPPFLAGS) -DIDISP_TESTING -DIDISP_FUNCTIONS_PATH='"$(CURDIR)/tests/dispatch-fixture.sh"' $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) $(COMMON) $(USER)/ctl.c $(LDFLAGS) $(JSON_C_LIBS) -o $@
-build/test-tasks: $(COMMON) tests/test-tasks.c $(USER)/guard.h | build
-	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) -DIDISP_TESTING -I$(USER) $(COMMON) tests/test-tasks.c $(LDFLAGS) $(JSON_C_LIBS) -o $@
+$(PROGRAMS): $(USER)/common.c $(USER)/guard.h
+$(PROGRAMS) build/qmp-fixture: | build
+	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) -I$(USER) -ffunction-sections $(filter %.c,$^) $(LDFLAGS) -Wl,--gc-sections $(JSON_C_LIBS) -o $@
 check: userspace build/test-policy build/test-tasks build/idisp-ctl-test
 	./build/test-policy
 	./build/test-tasks
@@ -42,13 +44,8 @@ check: userspace build/test-policy build/test-tasks build/idisp-ctl-test
 	bash tests/test-history.sh
 	bash tests/test-temporary.sh
 	bash tests/test-diagnostics.sh
-	bash tests/test-migration.sh
 	bash tests/test-dkms.sh
 	bash tests/test-dkms-source.sh
-build/idisp-daemon-test: $(COMMON) $(USER)/daemon.c $(USER)/guard.h | build
-	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) -DIDISP_TESTING $(COMMON) $(USER)/daemon.c $(LDFLAGS) $(JSON_C_LIBS) -o $@
-build/qmp-fixture: tests/qmp-fixture.c | build
-	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) $< $(LDFLAGS) $(JSON_C_LIBS) -o $@
 check-integration: build/idisp-daemon-test build/qmp-fixture
 	bash tests/test-integration.sh
 install: userspace install-control

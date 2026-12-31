@@ -8,7 +8,7 @@ Source baseline:
 - Proxmox kernel source revision: `96e00c2c33d0d5f20381742dd88096c1038fdb55`.
 - Reviewed kernel ABI: `7.0.14-32-pve`.
 
-The local DMA-BUF revocation and cleanup paths select the notification function declared by the target kernel headers. Both paths keep the original reservation locking.
+The private driver rejects PCI hot reset, IOEVENTFD and device feature requests, including DMA-BUF export. Only the hot reset information query remains available for bus and slot resets.
 
 The repository is licensed under GPL-2.0-only unless an individual source file states otherwise. json-c is linked as a system library and is not vendored. Firmware and kernel binary modules are not included in the public source tree.
 

@@ -67,12 +67,12 @@ int identity_read(pid_t pid, struct identity *out)
     return 0;
 }
 
-int identity_current(const struct settings *s, struct identity *out)
+int identity_current(const char *pidfile, struct identity *out)
 {
     char line[64], *end;
     long pid;
     memset(out, 0, sizeof(*out));
-    if (read_text(s->pidfile, line, sizeof(line))) return errno == ENOENT ? 0 : -1;
+    if (read_text(pidfile, line, sizeof(line))) return errno == ENOENT ? 0 : -1;
     errno = 0; pid = strtol(line, &end, 10);
     if (errno || *end || pid <= 1 || pid > INT_MAX) return -1;
     if (identity_read((pid_t)pid, out)) {
@@ -125,7 +125,7 @@ int settings_load(const char *path, struct settings *s)
         while (end > line && isspace((unsigned char)end[-1])) *--end = 0;
         if (!*line || *line == '#') continue;
         eq = strchr(line, '=');
-        if (!eq) { fclose(f); return -1; }
+        if (!eq) goto bad;
         *eq++ = 0;
 #define TEXT(k, dst) if (!strcmp(line, k)) { if (text_setting(s->dst, sizeof(s->dst), eq)) goto bad; continue; }
 #define NUM(k, dst) if (!strcmp(line, k)) { if (number(eq, &s->dst)) goto bad; continue; }
@@ -136,9 +136,9 @@ int settings_load(const char *path, struct settings *s)
 #ifdef IDISP_TESTING
         TEXT("RUNTIME", runtime) TEXT("QMP_SOCKET", socket) TEXT("PID_FILE", pidfile)
 #endif
-        /* The CLI validates hardware fields. GATEWAY is accepted only for legacy configs. */
+        /* The CLI validates hardware and storage settings. */
         if (!strcmp(line, "PROFILE") || !strcmp(line, "GPU_BDF") || !strcmp(line, "HDA_BDF") ||
-            !strcmp(line, "STORAGE") || !strcmp(line, "GATEWAY")) continue;
+            !strcmp(line, "STORAGE")) continue;
         goto bad;
 #undef TEXT
 #undef NUM
@@ -221,7 +221,7 @@ out:
     return rc;
 }
 
-int run_program(char *const argv[], const char *log, unsigned timeout)
+static int run_program(char *const argv[], const char *log, unsigned timeout)
 {
     pid_t pid;
     int status;
@@ -229,7 +229,7 @@ int run_program(char *const argv[], const char *log, unsigned timeout)
     pid = fork();
     if (pid < 0) return -1;
     if (!pid) {
-        int fd = open(log ? log : "/dev/null", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+        int fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
         int in = open("/dev/null", O_RDONLY);
         if (fd < 0 || in < 0) _exit(126);
         dup2(in, 0); dup2(fd, 1); dup2(fd, 2);
@@ -307,15 +307,16 @@ int runtime_call(const struct settings *s, const char *action, const char *arg, 
 {
     char *argv[] = {(char *)s->runtime, "--config", (char *)s->config,
                     (char *)action, (char *)arg, NULL};
-    if (!arg) argv[4] = NULL;
-    if (log && !strcmp(strrchr(log, '/') ? strrchr(log, '/')+1 : log, "control.log"))
+    const char *slash = strrchr(log, '/');
+    if (!strcmp(slash ? slash + 1 : log, "control.log"))
         rotate_log(s, "control.log", log);
     return run_program(argv, log, s->start_timeout + 30);
 }
 
-int stop_token(const struct settings *s, char *out, size_t size)
+int stop_token(unsigned vmid, char *out, size_t size)
 {
-    char path[4096], line[32768], best[512] = "none";
+    char path[4096], line[32768], best[512] = "none", wanted[40];
+    snprintf(wanted, sizeof(wanted), "%u", vmid);
     const char *root = "/var/log/pve/tasks";
 #ifdef IDISP_TESTING
     if (getenv("IDISP_TEST_TASK_DIR")) root = getenv("IDISP_TEST_TASK_DIR");
@@ -336,7 +337,6 @@ int stop_token(const struct settings *s, char *out, size_t size)
             unsigned long long pid, start, when;
             if (sscanf(line, "%511s", upid) != 1 ||
                 sscanf(upid, "UPID:%127[^:]:%llx:%llx:%llx:%79[^:]:%39[^:]:", node, &pid, &start, &when, type, vm) != 6) continue;
-            char wanted[40]; snprintf(wanted, sizeof(wanted), "%u", s->vmid);
             if (strcmp(vm, wanted) || (strcmp(type, "qmstop") && strcmp(type, "qmshutdown") && strcmp(type, "hastop"))) continue;
             if (when > best_time || (when == best_time && (start > best_start || (start == best_start && pid > best_pid)))) {
                 best_time = when; best_start = start; best_pid = pid;

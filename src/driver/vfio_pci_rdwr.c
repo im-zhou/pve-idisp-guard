@@ -39,7 +39,7 @@
 #define vfio_iowrite8	iowrite8
 
 #define VFIO_IOWRITE(size) \
-int vfio_pci_core_iowrite##size(struct vfio_pci_core_device *vdev,	\
+static int vfio_pci_core_iowrite##size(struct vfio_pci_core_device *vdev,	\
 			bool test_mem, u##size val, void __iomem *io)	\
 {									\
 	if (test_mem) {							\
@@ -64,7 +64,7 @@ VFIO_IOWRITE(32)
 VFIO_IOWRITE(64)
 
 #define VFIO_IOREAD(size) \
-int vfio_pci_core_ioread##size(struct vfio_pci_core_device *vdev,	\
+static int vfio_pci_core_ioread##size(struct vfio_pci_core_device *vdev,	\
 			bool test_mem, u##size *val, void __iomem *io)	\
 {									\
 	if (test_mem) {							\
@@ -130,11 +130,11 @@ VFIO_IORDWR(64)
  * reads with -1.  This is intended for handling MSI-X vector tables and
  * leftover space for ROM BARs.
  */
-ssize_t vfio_pci_core_do_io_rw(struct vfio_pci_core_device *vdev, bool test_mem,
+static ssize_t vfio_pci_core_do_io_rw(struct vfio_pci_core_device *vdev, bool test_mem,
 			       void __iomem *io, char __user *buf,
 			       loff_t off, size_t count, size_t x_start,
 			       size_t x_end, bool iswrite,
-			       enum vfio_pci_io_width max_width)
+			       unsigned int max_width)
 {
 	ssize_t done = 0;
 	int ret;
@@ -230,7 +230,7 @@ ssize_t vfio_pci_bar_rw(struct vfio_pci_core_device *vdev, char __user *buf,
 	void __iomem *io;
 	struct resource *res = &vdev->pdev->resource[bar];
 	ssize_t done;
-	enum vfio_pci_io_width max_width = VFIO_PCI_IO_WIDTH_8;
+	unsigned int max_width = sizeof(u64);
 
 	if (pci_resource_start(pdev, bar))
 		end = pci_resource_len(pdev, bar);
@@ -268,7 +268,7 @@ ssize_t vfio_pci_bar_rw(struct vfio_pci_core_device *vdev, char __user *buf,
 		 * Disable qword access to the ROM bar universally, which
 		 * worked reliably for years before qword access is enabled.
 		 */
-		max_width = VFIO_PCI_IO_WIDTH_4;
+		max_width = sizeof(u32);
 	} else {
 		int ret = vfio_pci_core_setup_barmap(vdev, bar);
 		if (ret) {
@@ -359,7 +359,7 @@ ssize_t vfio_pci_vga_rw(struct vfio_pci_core_device *vdev, char __user *buf,
 	 * to the memory enable bit in the command register.
 	 */
 	done = vfio_pci_core_do_io_rw(vdev, false, iomem, buf, off, count,
-				      0, 0, iswrite, VFIO_PCI_IO_WIDTH_4);
+				      0, 0, iswrite, sizeof(u32));
 
 	vga_put(vdev->pdev, rsrc);
 
@@ -371,139 +371,3 @@ ssize_t vfio_pci_vga_rw(struct vfio_pci_core_device *vdev, char __user *buf,
 	return done;
 }
 #endif
-
-static void vfio_pci_ioeventfd_do_write(struct vfio_pci_ioeventfd *ioeventfd,
-					bool test_mem)
-{
-	switch (ioeventfd->count) {
-	case 1:
-		vfio_pci_core_iowrite8(ioeventfd->vdev, test_mem,
-				       ioeventfd->data, ioeventfd->addr);
-		break;
-	case 2:
-		vfio_pci_core_iowrite16(ioeventfd->vdev, test_mem,
-					ioeventfd->data, ioeventfd->addr);
-		break;
-	case 4:
-		vfio_pci_core_iowrite32(ioeventfd->vdev, test_mem,
-					ioeventfd->data, ioeventfd->addr);
-		break;
-	case 8:
-		vfio_pci_core_iowrite64(ioeventfd->vdev, test_mem,
-					ioeventfd->data, ioeventfd->addr);
-		break;
-	}
-}
-
-static int vfio_pci_ioeventfd_handler(void *opaque, void *unused)
-{
-	struct vfio_pci_ioeventfd *ioeventfd = opaque;
-	struct vfio_pci_core_device *vdev = ioeventfd->vdev;
-
-	if (ioeventfd->test_mem) {
-		if (!down_read_trylock(&vdev->memory_lock))
-			return 1; /* Lock contended, use thread */
-		if (!__vfio_pci_memory_enabled(vdev)) {
-			up_read(&vdev->memory_lock);
-			return 0;
-		}
-	}
-
-	vfio_pci_ioeventfd_do_write(ioeventfd, false);
-
-	if (ioeventfd->test_mem)
-		up_read(&vdev->memory_lock);
-
-	return 0;
-}
-
-static void vfio_pci_ioeventfd_thread(void *opaque, void *unused)
-{
-	struct vfio_pci_ioeventfd *ioeventfd = opaque;
-
-	vfio_pci_ioeventfd_do_write(ioeventfd, ioeventfd->test_mem);
-}
-
-int vfio_pci_ioeventfd(struct vfio_pci_core_device *vdev, loff_t offset,
-		       uint64_t data, int count, int fd)
-{
-	struct pci_dev *pdev = vdev->pdev;
-	loff_t pos = offset & VFIO_PCI_OFFSET_MASK;
-	int ret, bar = VFIO_PCI_OFFSET_TO_INDEX(offset);
-	struct vfio_pci_ioeventfd *ioeventfd;
-
-	/* Only support ioeventfds into BARs */
-	if (bar > VFIO_PCI_BAR5_REGION_INDEX)
-		return -EINVAL;
-
-	if (pos + count > pci_resource_len(pdev, bar))
-		return -EINVAL;
-
-	/* Disallow ioeventfds working around MSI-X table writes */
-	if (bar == vdev->msix_bar &&
-	    !(pos + count <= vdev->msix_offset ||
-	      pos >= vdev->msix_offset + vdev->msix_size))
-		return -EINVAL;
-
-	ret = vfio_pci_core_setup_barmap(vdev, bar);
-	if (ret)
-		return ret;
-
-	mutex_lock(&vdev->ioeventfds_lock);
-
-	list_for_each_entry(ioeventfd, &vdev->ioeventfds_list, next) {
-		if (ioeventfd->pos == pos && ioeventfd->bar == bar &&
-		    ioeventfd->data == data && ioeventfd->count == count) {
-			if (fd == -1) {
-				vfio_virqfd_disable(&ioeventfd->virqfd);
-				list_del(&ioeventfd->next);
-				vdev->ioeventfds_nr--;
-				kfree(ioeventfd);
-				ret = 0;
-			} else
-				ret = -EEXIST;
-
-			goto out_unlock;
-		}
-	}
-
-	if (fd < 0) {
-		ret = -ENODEV;
-		goto out_unlock;
-	}
-
-	if (vdev->ioeventfds_nr >= VFIO_PCI_IOEVENTFD_MAX) {
-		ret = -ENOSPC;
-		goto out_unlock;
-	}
-
-	ioeventfd = kzalloc_obj(*ioeventfd, GFP_KERNEL_ACCOUNT);
-	if (!ioeventfd) {
-		ret = -ENOMEM;
-		goto out_unlock;
-	}
-
-	ioeventfd->vdev = vdev;
-	ioeventfd->addr = vdev->barmap[bar] + pos;
-	ioeventfd->data = data;
-	ioeventfd->pos = pos;
-	ioeventfd->bar = bar;
-	ioeventfd->count = count;
-	ioeventfd->test_mem = vdev->pdev->resource[bar].flags & IORESOURCE_MEM;
-
-	ret = vfio_virqfd_enable(ioeventfd, vfio_pci_ioeventfd_handler,
-				 vfio_pci_ioeventfd_thread, NULL,
-				 &ioeventfd->virqfd, fd);
-	if (ret) {
-		kfree(ioeventfd);
-		goto out_unlock;
-	}
-
-	list_add(&ioeventfd->next, &vdev->ioeventfds_list);
-	vdev->ioeventfds_nr++;
-
-out_unlock:
-	mutex_unlock(&vdev->ioeventfds_lock);
-
-	return ret;
-}

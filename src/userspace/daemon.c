@@ -105,8 +105,8 @@ static int recover(const struct settings *s, struct policy *p, const char *state
     if (runtime_call(s, "snapshot", dir, log)) return latch(s, p, state_path, "snapshot-or-scope-failed");
     while (!stopping) {
         struct identity now;
-        int present = identity_current(s, &now);
-        if (present < 0 || stop_token(s, current_token, sizeof(current_token))) return latch(s, p, state_path, "identity-or-task-read-failed");
+        int present = identity_current(s->pidfile, &now);
+        if (present < 0 || stop_token(s->vmid, current_token, sizeof(current_token))) return latch(s, p, state_path, "identity-or-task-read-failed");
         if (strcmp(token, current_token)) {
             event_log(s, "restart-cancelled", "operator-stop-request", "Restart cancelled by operator stop request");
             return save_phase(s, p, state_path, "idle");
@@ -130,7 +130,7 @@ static int recover(const struct settings *s, struct policy *p, const char *state
     rc = runtime_call(s, "health", dir, log);
     if (rc == RUNTIME_CANCELLED) goto pve_reboot;
     if (rc) return latch(s, p, state_path, "native-health-check-failed");
-    if (stop_token(s, current_token, sizeof(current_token))) return latch(s, p, state_path, "task-read-failed");
+    if (stop_token(s->vmid, current_token, sizeof(current_token))) return latch(s, p, state_path, "task-read-failed");
     if (strcmp(token, current_token) || stopping) {
         event_log(s, "restart-cancelled", "operator-stop-after-health", "Restart cancelled after health check due to stop request");
         return save_phase(s, p, state_path, "idle");
@@ -147,7 +147,7 @@ static int recover(const struct settings *s, struct policy *p, const char *state
     }
     if (rc) return latch(s, p, state_path, "qm-start-failed-no-retry");
     struct identity next;
-    if (identity_current(s, &next) != 1 || identity_equal(next, old) || runtime_call(s, "live", "watch", log))
+    if (identity_current(s->pidfile, &next) != 1 || identity_equal(next, old) || runtime_call(s, "live", "watch", log))
         return latch(s, p, state_path, "new-process-health-failed");
     event_log(s, "recovered", dir, "Recovery complete, VM restarted (logs=%s)", dir);
     return save_phase(s, p, state_path, "watch");
@@ -244,7 +244,7 @@ int main(int argc, char **argv)
     while (!stopping) {
         if (p.locked) { sleep(1); continue; }
         struct identity current;
-        int present = identity_current(&s, &current);
+        int present = identity_current(s.pidfile, &current);
         if (present < 0) { if (latch(&s, &p, state_path, "pidfile-invalid")) break; continue; }
         if (!present || identity_equal(current, ignored)) {
             if (q.fd >= 0) { qmp_close(&q); watched.pid = 0; }
@@ -260,7 +260,7 @@ int main(int argc, char **argv)
             if (qmp_action(&q, "shutdown")) {
                 qmp_close(&q); if (latch(&s, &p, state_path, "cannot-arm-qmp")) break; continue;
             }
-            if (stop_token(&s, token, sizeof(token))) {
+            if (stop_token(s.vmid, token, sizeof(token))) {
                 qmp_close(&q); if (latch(&s, &p, state_path, "task-read-failed")) break; continue;
             }
             watched = current; ignored.pid = 0; armed_at = boot_seconds(); guard_at = armed_at;

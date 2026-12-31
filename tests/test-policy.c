@@ -37,7 +37,7 @@ int main(void)
     p.locked=true; CHECK(policy_reserve(&p,&s,703)<0); CHECK(!p.count);
     char dir[]="build/idisp-policy-test-XXXXXX"; CHECK(mkdtemp(dir)!=NULL);
     char path[256]; snprintf(path,sizeof(path),"%s/state.json",dir);
-    char previous[300]; snprintf(previous,sizeof(previous),"%s.tmp.%ld",path,(long)getpid());
+    char previous[300]; snprintf(previous,sizeof(previous),"%s.tmp.%ld.ABC123",path,(long)getpid());
     FILE *busy=fopen(previous,"wx"); CHECK(busy!=NULL);
     strcpy(p.phase,"locked"); strcpy(p.reason,"health-failed"); strcpy(p.boot,"test-boot");
     p.streak=3; p.count=2; p.attempts[0]=100; p.attempts[1]=200;

@@ -14,7 +14,7 @@ native_owners() { :; }
 native_idle() { echo idle; }
 codec() { echo '[]'; }
 identity() { echo "${process:-100 200}"; }
-UTIL=identity
+CTL=identity
 dmesg() { head -c 300000 /dev/zero; echo final-line; }
 journalctl() { exit 99; }
 ip() { exit 98; }
@@ -32,10 +32,7 @@ reject() {
     grep -Fq "$expected" "$IDISP_HOME/error"
 }
 
-# Old configuration files still load. No network tools or PVE host required.
-cp examples/adlp.conf "$IDISP_HOME/legacy.conf"
-echo GATEWAY=localhost >> "$IDISP_HOME/legacy.conf"
-load_config "$IDISP_HOME/legacy.conf"
+load_config examples/adlp.conf
 init_dirs
 mkdir "$IDISP_HOME/pve"
 touch "$VM_CONFIG"
@@ -52,7 +49,7 @@ tail -c 11 "$dest/dmesg.txt" | grep -Fxq final-line
 grep -Eq '^201 [a-f0-9]{64} 100 200$' "$dest/other-vms.txt"
 [[ $(wc -l < "$dest/other-vms.txt") == 2 ]]
 health "$dest"
-[[ ! -e $dest/gateway.txt && ! -e $SNAP_DIR/scope ]]
+[[ ! -e $SNAP_DIR/scope ]]
 touch "$IDISP_HOME/pve/202.conf"
 reject 'cannot verify' health "$dest"
 unlink "$IDISP_HOME/pve/202.conf"

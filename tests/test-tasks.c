@@ -19,10 +19,10 @@ static void put(const char *path, const char *text)
     assert(!fclose(f));
 }
 
-static void expect(const struct settings *s, const char *value)
+static void expect(const char *value)
 {
     char token[512];
-    assert(!stop_token(s, token, sizeof(token)));
+    assert(!stop_token(9001, token, sizeof(token)));
     assert(!strcmp(token, value)); checks++;
 }
 
@@ -30,28 +30,27 @@ int main(void)
 {
     char dir[] = "build/idisp-task-test.XXXXXXXX";
     char active[256], index[256], rotated[256];
-    struct settings s = {.vmid = 9001};
     assert(mkdtemp(dir)); assert(!setenv("IDISP_TEST_TASK_DIR", dir, 1));
     snprintf(active, sizeof(active), "%s/active", dir);
     snprintf(index, sizeof(index), "%s/index", dir);
     snprintf(rotated, sizeof(rotated), "%s/index.1", dir);
     put(active, "");
-    expect(&s, "none"); /* New task history has no archive yet. */
-    put(index, old_stop); expect(&s, old_stop);
+    expect("none"); /* New task history has no archive yet. */
+    put(index, old_stop); expect(old_stop);
     assert(!rename(index, rotated));
-    expect(&s, old_stop); /* index is absent after rotation. */
-    put(active, new_stop); expect(&s, new_stop);
+    expect(old_stop); /* index is absent after rotation. */
+    put(active, new_stop); expect(new_stop);
     put(index, "UPID:fixture:00000099:00000099:7FFFFFF0:qmstop:9002:root@pam:");
-    expect(&s, new_stop); /* Another VM must not cancel this request. */
-    put(index, new_stop); put(active, ""); expect(&s, new_stop);
-    assert(!unlink(index)); expect(&s, old_stop);
+    expect(new_stop); /* Another VM must not cancel this request. */
+    put(index, new_stop); put(active, ""); expect(new_stop);
+    assert(!unlink(index)); expect(old_stop);
     assert(!unlink(active));
-    char token[512]; assert(stop_token(&s, token, sizeof(token))); checks++;
+    char token[512]; assert(stop_token(9001, token, sizeof(token))); checks++;
     put(active, "");
     assert(!mkdir(index, 0700));
-    assert(stop_token(&s, token, sizeof(token))); checks++; /* Read errors fail closed. */
+    assert(stop_token(9001, token, sizeof(token))); checks++; /* Read errors fail closed. */
     assert(!rmdir(index));
-    assert(!unlink(rotated)); expect(&s, "none");
+    assert(!unlink(rotated)); expect("none");
     printf("task rotation checks passed: %u; evidence: %s\n", checks, dir);
     return 0;
 }

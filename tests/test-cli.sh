@@ -80,3 +80,47 @@ echo 'touch "$IDISP_HOME/unexpected"' > "$dir/105.conf"
 build/idisp-ctl help | awk '$2 == "CONFIG" { print $1 }' | sort > "$IDISP_HOME/actions"
 suggest help '' | sort | cmp - "$IDISP_HOME/actions"
 echo 'VMID, explicit path and Bash completion checks passed'
+
+# Fresh enrollment and the generated hook run against a fake PVE layout.
+(
+    IDISP_HOME=$IDISP_HOME/new
+    mkdir -p "$IDISP_HOME/config"
+    conf=$IDISP_HOME/config/200.conf
+    cp examples/adlp.conf "$conf"
+    kernel_ok() { :; }; profile_ok() { :; }; artifact_ok() { :; }
+    stopped() { [[ ! -e $IDISP_HOME/running ]]; }; native_owners() { :; }; codec() { :; }
+    pvesm() { echo "$IDISP_HOME/snippet"; }
+    api_config() { cat "$IDISP_HOME/api"; }
+    kernel_resolve() { MODULE_ORIGIN=dkms-installed; VM_CONFIG=$IDISP_HOME/current; [[ ! -d $BOOT_STATE/dkms ]] || MODULE_ORIGIN=dkms-boot; }
+    cache_dkms_module() { begin_boot; mkdir "$BOOT_STATE/dkms"; }
+    prepare_boot() { [[ $MODULE_ORIGIN == dkms-boot ]]; echo seed > "$BOOT_STATE/seed.conf"; }
+    qm() {
+        [[ $1 == set && $2 == 200 && $3 == --digest && $4 == abc && $5 == --hostpci0 &&
+           $7 == --hostpci1 && $9 == --args && ${11} == --hookscript ]]
+        jq -n --arg gpu "$6" --arg hda "$8" --arg args "${10}" --arg hook "${12}" \
+            '{hostpci0:$gpu,hostpci1:$hda,args:$args,hookscript:$hook}' > "$IDISP_HOME/api"
+        jq -r 'to_entries[] | "\(.key): \(.value)"' "$IDISP_HOME/api" > "$VM_CONFIG"
+    }
+    echo '{"digest":"abc","hostpci0":"0000:00:02.0,pcie=1","hostpci1":"0000:00:1f.3","args":"-cpu host"}' > "$IDISP_HOME/api"
+    touch "$IDISP_HOME/running"
+    set +e
+    ( set -e; admin_main prepare "$conf" ) >/dev/null 2>&1
+    rc=$?
+    set -e
+    [[ $rc != 0 && ! -e $IDISP_HOME/snippet ]]
+    unlink "$IDISP_HOME/running"
+    admin_main prepare "$conf"
+    admin_main activate 200
+    load_config "$conf"
+    cmp "$VM_CONFIG" "$STATE_DIR/expected-vm.conf"
+    jq -e --arg socket "$QMP_SOCKET" '.hookscript=="local:snippets/pve-idisp-guard-200.sh" and
+        .hostpci0=="0000:00:02.0,pcie=1,driver=keep" and
+        .hostpci1=="0000:00:1f.3,driver=keep" and (.args|contains($socket)) and
+        (.args|startswith("-cpu host "))' "$IDISP_HOME/api" >/dev/null
+    [[ -L $IDISP_HOME/snippet && -x $STATE_DIR/hook.sh ]]
+    grep -F " hook $(printf '%q' "$conf") " "$STATE_DIR/hook.sh" >/dev/null
+    hook_main "$conf" 200 pre-stop
+    hook_main "$conf" 200 post-pci-prepare
+    [[ ! -e $SNAP_DIR/hook-pre-stop && ! -e $SNAP_DIR/hook-post-pci-prepare ]]
+    echo 'Fresh enrollment and hook checks passed'
+)

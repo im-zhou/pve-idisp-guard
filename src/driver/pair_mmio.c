@@ -93,16 +93,10 @@ int pair_mmio_begin(struct vfio_pci_core_device *gpu,
 		ret = -EBUSY;
 		goto unlock_registry;
 	}
-	/* The candidate prohibits DMA-BUF export. BAR PTE invalidation alone does
-	 * not invalidate DMA-BUF aliases, IOEVENTFD writers or active GPU DMA.
-	 * Never silently extend the supported mapping policy.
+	/* The driver rejects IOEVENTFD and all device features, so there
+	 * are no DMA-BUF aliases, asynchronous BAR writers or low-power
+	 * sessions to revoke. Both memory locks span the paired reset.
 	 */
-	if (!list_empty(&gpu->dmabufs) || !list_empty(&hda->dmabufs) ||
-	    gpu->ioeventfds_nr || hda->ioeventfds_nr ||
-	    gpu->pm_runtime_engaged || hda->pm_runtime_engaged) {
-		ret = -EOPNOTSUPP;
-		goto unlock_hda;
-	}
 	unmap_mapping_range(hda->vdev.inode->i_mapping, start, end-start, true);
 	transaction.gpu = gpu;
 	transaction.hda = hda;
@@ -113,7 +107,6 @@ int pair_mmio_begin(struct vfio_pci_core_device *gpu,
 	if (!ret)
 		return 0; /* Both locks deliberately span the native reset and finish. */
 	memset(&transaction, 0, sizeof(transaction));
-unlock_hda:
 	up_write(&hda->memory_lock);
 unlock_registry:
 	mutex_unlock(&registry_lock);

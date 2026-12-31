@@ -2,7 +2,7 @@
 
 [中文说明](uninstall.zh-CN.md) · [Back to README](../README.md)
 
-Run the commands as root in Bash on the host. Replace `200` with your VMID and `0.6.2` with the version to remove.
+Run the commands as root in Bash on the host. Replace `200` with your VMID and `0.7.0` with the version to remove.
 
 Use section 1 to remove one driver version. For a full uninstall, start at section 2.
 
@@ -20,14 +20,14 @@ dkms status -m pve-idisp-guard
 Remove the selected version and check the remaining registrations.
 
 ```bash
-idisp-ctl dkms-remove 200 0.6.2
+idisp-ctl dkms-remove 200 0.7.0
 dkms status -m pve-idisp-guard
 ```
 
 Removal deletes the DKMS registration, build artifacts and these two paths for the selected version.
 
-- Source copy at `/opt/pve-idisp-guard/src/pve-idisp-guard-0.6.2`
-- Symlink at `/usr/src/pve-idisp-guard-0.6.2`
+- Source copy at `/opt/pve-idisp-guard/src/pve-idisp-guard-0.7.0`
+- Symlink at `/usr/src/pve-idisp-guard-0.7.0`
 
 The Git checkout, other versions, VM configuration and current boot cache remain intact. If you still use the driver, confirm that a version shows `installed` for the target kernel before rebooting.
 
@@ -73,8 +73,7 @@ pvesm path local:snippets/pve-idisp-guard-200.sh
 After checking the configuration, remove the verified link.
 
 ```bash
-readlink /var/lib/vz/snippets/pve-idisp-guard-200.sh | grep -Fx '/opt/pve-idisp-guard/vm/200/runtime/hook.sh' &&
-    unlink /var/lib/vz/snippets/pve-idisp-guard-200.sh
+readlink /var/lib/vz/snippets/pve-idisp-guard-200.sh | grep -Fx '/opt/pve-idisp-guard/vm/200/runtime/hook.sh' && unlink /var/lib/vz/snippets/pve-idisp-guard-200.sh
 ```
 
 ## 3. Clean up the host
@@ -98,10 +97,10 @@ dkms status -m pve-idisp-guard
 ls -l /opt/pve-idisp-guard/src/ /usr/src/
 ```
 
-Run the removal command once per listed version. The example uses 0.6.2. Check for remaining registrations, source copies and version links afterward.
+Run the removal command once per listed version. The example uses 0.7.0. Check for remaining registrations, source copies and version links afterward.
 
 ```bash
-idisp-ctl dkms-remove 200 0.6.2
+idisp-ctl dkms-remove 200 0.7.0
 dkms status -m pve-idisp-guard
 ls -la /opt/pve-idisp-guard/src/
 find /usr/src -maxdepth 1 -name 'pve-idisp-guard-*' -ls

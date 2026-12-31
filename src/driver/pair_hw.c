@@ -20,43 +20,13 @@
 #define STATE_MASK (STATE(8)|STATE(7)|STATE(6)|STATE(1))
 #define MAP_SIZE 0x74000
 static unsigned int phase,pw_original,pin_original,gctl_original;
-static unsigned int lctl_before_crst=~0U,lctl_reset_readback=~0U;
-static int rollback_result;
 static int prepare_result=-999;
 static unsigned int close_reset_holds;
 module_param_named(hw_prepare_phase,phase,uint,0444);
 module_param_named(hw_prepare_result,prepare_result,int,0444);
 module_param_named(hw_close_reset_holds,close_reset_holds,uint,0444);
 static bool prepared,active_a_audio_quiet;
-void pair_hw_allow_active_a(bool value){active_a_audio_quiet=value;}
 static const unsigned int down_order[]={8,7,6,1};
-static bool live(struct pci_dev *g,struct pci_dev *h)
-{
-    u32 id;
-    return !pci_read_config_dword(g,0,&id) && id==0x46a68086 &&
-           !pci_read_config_dword(h,0,&id) && id==0x51c88086;
-}
-static bool in_d0(struct pci_dev *dev)
-{
-    u16 pm;
-    int cap=pci_find_capability(dev,PCI_CAP_ID_PM);
-    return cap>=0x40 && !pci_read_config_word(dev,cap+PCI_PM_CTRL,&pm) &&
-           !(pm&PCI_PM_CTRL_STATE_MASK);
-}
-static bool caps_ok(void __iomem *h)
-{
-    unsigned int offset=readw(h+0x14),i;
-    u32 v;
-    if(offset!=0xc00)return false;
-    for(i=0;i<64;i++){
-        if(!offset)return true;
-        if((offset&3) || offset>0x4000-4)return false;
-        v=readl(h+offset);
-        if(v==~0U)return false;
-        offset=v&0xffff;
-    }
-    return false;
-}
 static int restore(void __iomem *g,void __iomem *h)
 {
     unsigned int i,idx;
@@ -76,7 +46,7 @@ static int restore(void __iomem *g,void __iomem *h)
     return readl_poll_timeout(h+8,value,
         !!(value&1)==!!(gctl_original&1),50,20000);
 }
-int pair_hw_prepare(bool closing)
+int pair_hw_prepare(bool closing, bool active_a_quiet)
 {
     struct pci_dev *gpu=NULL,*hda=NULL;
     void __iomem *g=NULL,*h=NULL;
@@ -85,8 +55,10 @@ int pair_hw_prepare(bool closing)
     u32 value,lctl,pw,cg=0,pipe,external;
     u32 log_freq,log_pin,log_pw,log_gctl;
     unsigned int i,idx,streams;
-    int ret=-ENODEV;
+    u32 lctl_before_crst,lctl_reset_readback;
+    int ret=-ENODEV,rollback_result;
     bool prior_prepared=prepared;
+    active_a_audio_quiet=active_a_quiet;
     prepared=false;phase=0;
     gpu=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(2,0));
     hda=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(31,3));
@@ -96,8 +68,8 @@ int pair_hw_prepare(bool closing)
     if(!pci_dev_trylock(gpu)){ret=-EBUSY;goto out;}gl=true;
     if(!pci_dev_trylock(hda)){ret=-EBUSY;goto out;}hl=true;
     if(!gpu->dev.driver || strcmp(gpu->dev.driver->name,"pve-idisp-live") ||
-       (!hda->dev.driver || strcmp(hda->dev.driver->name,"pve-idisp-live")) || !live(gpu,hda) ||
-       !in_d0(gpu) || !in_d0(hda)){ret=-EBUSY;goto out;}
+       (!hda->dev.driver || strcmp(hda->dev.driver->name,"pve-idisp-live")) || !pair_ids_match(gpu,hda) ||
+       !pair_in_d0(gpu) || !pair_in_d0(hda)){ret=-EBUSY;goto out;}
     if(pci_resource_len(gpu,0)<MAP_SIZE || pci_resource_len(hda,0)<0x4000){ret=-EINVAL;goto out;}
     if(pci_read_config_word(gpu,PCI_COMMAND,&gc) || pci_read_config_word(hda,PCI_COMMAND,&hc))goto out;
     pci_write_config_word(gpu,PCI_COMMAND,(gc&~PCI_COMMAND_MASTER)|PCI_COMMAND_MEMORY);
@@ -113,18 +85,17 @@ int pair_hw_prepare(bool closing)
         gctl_original,lctl,pw_original,pin_original,log_freq);
     /* Subsequent VFIO resets keep HDA in the already verified reset hold.
      * Register reads below are defaults where CRST=0, not live link state.
-     * No guest MMIO/DMA is permitted by this test driver.
      */
     if(prior_prepared && gctl_original==0 && lctl==0x00010004 &&
        !(pw_original&(REQ_MASK|STATE_MASK)) && !(pin_original&BIT(31)) &&
-       (pin_original&~0xb01ff1ffU)==0 && readl(g+FREQ)==0x8010 && caps_ok(h)){
+       (pin_original&~0xb01ff1ffU)==0 && readl(g+FREQ)==0x8010 && pair_hda_caps_ok(h)){
         prepared=true;ret=0;
         pr_debug("reuse verified reset hold: no new power/link transition\n");
         goto out;
     }
     reset_hold=closing && gctl_original==0 && lctl==0x00010004;
     if(!(gctl_original&1) && !reset_hold){ret=-EBUSY;goto out;}
-    if(!caps_ok(h) || gctl_original==~0U || pw_original==~0U ||
+    if(!pair_hda_caps_ok(h) || gctl_original==~0U || pw_original==~0U ||
        readl(g+0x65020)!=0x8086281c || readl(g+FREQ)!=0x8010 ||
        (pin_original&~0xb01ff1ffU) || !(pw_original&STATE(0)) ||
        (!reset_hold && lctl!=0x00000004 && lctl!=0x00810004)){ret=-EIO;goto out;}
@@ -217,7 +188,7 @@ release:
     if(cg_saved)pci_write_config_dword(hda,0x48,cg);
     if(g)pci_iounmap(gpu,g);
     if(h)pci_iounmap(hda,h);
-    if(saved && live(gpu,hda)){
+    if(saved && pair_ids_match(gpu,hda)){
         pci_write_config_word(gpu,PCI_COMMAND,gc&~PCI_COMMAND_MASTER);
         pci_write_config_word(hda,PCI_COMMAND,hc&~PCI_COMMAND_MASTER);
     }
@@ -231,7 +202,7 @@ release:
 
 bool pair_hw_is_prepared(void){return prepared;}
 
-int pair_hw_restore_audio(u32 pin,u32 freq,bool gpu_locked,bool keep_live)
+int pair_hw_restore_audio(u32 pin,u32 freq,bool keep_live)
 {
     struct pci_dev *gpu=NULL,*hda=NULL;
     void __iomem *g=NULL,*h=NULL;
@@ -243,9 +214,9 @@ int pair_hw_restore_audio(u32 pin,u32 freq,bool gpu_locked,bool keep_live)
     gpu=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(2,0));
     hda=pci_get_domain_bus_and_slot(0,0,PCI_DEVFN(31,3));
     if(!gpu || !hda)goto out;
-    if(!gpu_locked){if(!pci_dev_trylock(gpu)){ret=-EBUSY;goto out;}gl=true;}
+    if(!pci_dev_trylock(gpu)){ret=-EBUSY;goto out;}gl=true;
     if(!pci_dev_trylock(hda)){ret=-EBUSY;goto out;}hl=true;
-    if(!live(gpu,hda) || !hda->dev.driver || strcmp(hda->dev.driver->name,"pve-idisp-live") || !in_d0(gpu) || !in_d0(hda))goto out;
+    if(!pair_ids_match(gpu,hda) || !hda->dev.driver || strcmp(hda->dev.driver->name,"pve-idisp-live") || !pair_in_d0(gpu) || !pair_in_d0(hda))goto out;
     if(pci_read_config_word(gpu,PCI_COMMAND,&command) ||
        pci_read_config_word(hda,PCI_COMMAND,&hcommand) ||
        (command&PCI_COMMAND_MASTER) || (hcommand&PCI_COMMAND_MASTER)){ret=-EBUSY;goto out;}
@@ -254,7 +225,7 @@ int pair_hw_restore_audio(u32 pin,u32 freq,bool gpu_locked,bool keep_live)
     g=pci_iomap_range(gpu,0,0,MAP_SIZE);
     h=pci_iomap_range(hda,0,0,0x4000);
     if(!g || !h){ret=-ENOMEM;goto out;}
-    if(readl(h+8)!=0 || readl(h+0xc84)!=0x00010004 || !caps_ok(h)){ret=-EIO;goto out;}
+    if(readl(h+8)!=0 || readl(h+0xc84)!=0x00010004 || !pair_hda_caps_ok(h)){ret=-EIO;goto out;}
     value=readl(g+PW2);
     if(value==~0U || (value&(REQ_MASK|STATE_MASK))){ret=-EBUSY;goto out;}
     writel(freq,g+FREQ);readl(g+FREQ);
@@ -269,13 +240,13 @@ out:
         pr_err("post-reset audio restore failed rc=%d\n", ret);
     if(g)pci_iounmap(gpu,g);
     if(h)pci_iounmap(hda,h);
-    if(saved && live(gpu,hda))pci_write_config_word(gpu,PCI_COMMAND,command);
-    if(hsaved && live(gpu,hda))pci_write_config_word(hda,PCI_COMMAND,hcommand);
+    if(saved && pair_ids_match(gpu,hda))pci_write_config_word(gpu,PCI_COMMAND,command);
+    if(hsaved && pair_ids_match(gpu,hda))pci_write_config_word(hda,PCI_COMMAND,hcommand);
     if(hl)pci_dev_unlock(hda);
     if(gl)pci_dev_unlock(gpu);
     if(hda)pci_dev_put(hda);
     if(gpu)pci_dev_put(gpu);
-    if(!ret)ret=pair_codec_rebuild(pin,freq,gpu_locked,keep_live,active_a_audio_quiet);
+    if(!ret)ret=pair_codec_rebuild(pin,freq,keep_live,active_a_audio_quiet);
     if(ret)prepared=false;
     return ret;
 }

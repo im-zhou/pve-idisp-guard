@@ -85,7 +85,6 @@ launch() {
     wait_for armed 1
 }
 setup normal
-echo GATEWAY=localhost >> "$case_dir/config"  # Older installations may still set this.
 for log in events.jsonl control.log; do
     truncate -s 4194304 "$case_dir/vm/9001/runtime/$log"
     for n in 1 2 3; do echo "$n" > "$case_dir/vm/9001/snapshots/$log.$n"; done
@@ -164,9 +163,9 @@ history=$case_dir/vm/9001/snapshots/attempt
 for n in {1..4}; do mkdir "$history/123456789012345678$n-idABC123"; done
 tmp=$case_dir/vm/9001/tmp
 mkdir -p "$tmp/hook.99999999.ABC12345"
-touch "$case_dir/vm/9001/runtime/recovery-state.json.tmp.99999999"
+touch "$case_dir/vm/9001/runtime/recovery-state.json.tmp.99999999.ABC123"
 launch
-[[ ! -e $tmp/hook.99999999.ABC12345 && ! -e $case_dir/vm/9001/runtime/recovery-state.json.tmp.99999999 ]]
+[[ ! -e $tmp/hook.99999999.ABC12345 && ! -e $case_dir/vm/9001/runtime/recovery-state.json.tmp.99999999.ABC123 ]]
 mkdir "$tmp/driver.99999999.ABC12345"
 exec {busy}<"$tmp"
 flock -s "$busy"

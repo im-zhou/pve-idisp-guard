@@ -53,6 +53,11 @@ for bad in '' 0.0.0; do
 done
 if IMPORT=vfio_pci_core_init_dev build > "$base/import.log" 2>&1; then exit 1; fi
 grep -q 'Unexpected shared VFIO' "$base/import.log"
+for symbol in pci_reset_bus pci_reset_slot dma_buf_export pcim_p2pdma_init pci_enable_sriov; do
+    if IMPORT=$symbol build > "$base/import.log" 2>&1; then exit 1; fi
+    grep -Fq "Unexpected driver import $symbol" "$base/import.log"
+done
+IMPORT=pci_probe_reset_bus build > "$base/probe.log" 2>&1
 cat > "$base/config" <<CONFIG
 VMID=9001
 HISTORY_KEEP=3

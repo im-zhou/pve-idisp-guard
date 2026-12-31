@@ -9,7 +9,6 @@
 #include <linux/mm.h>
 #include <linux/fs.h>
 #include "vfio_pci_priv.h"
-#include "pair_core_init.h"
 #include "pair_hw.h"
 #include "pair_mmio.h"
 #include "pair_live_quiesce.h"
@@ -39,13 +38,14 @@ module_param(last_result,int,0444);module_param(faulted,bool,0444);
 module_param(hda_close_power_before,int,0444);module_param(hda_close_power_after,int,0444);
 module_param(hda_close_wake_result,int,0444);
 module_param(hda_close_pmcsr_before,ushort,0444);module_param(hda_close_pmcsr_after,ushort,0444);
-struct live_device {struct vfio_pci_core_device core;bool audio,opened;};
+struct live_device {struct vfio_pci_core_device core;bool audio;};
 static struct live_device *to_live(struct vfio_device *d)
 {return container_of(d,struct live_device,core.vdev);}
 static int prepare(void *context,enum vfio_pci_reset_reason reason)
 {
 	int ret=pair_live_prepare(reason==VFIO_PCI_RESET_CLOSE,freq_value);
-	if(!ret){pair_hw_allow_active_a(pair_live_active_a_proven());ret=pair_hw_prepare(reason==VFIO_PCI_RESET_CLOSE);}
+	if (!ret)
+		ret = pair_hw_prepare(reason == VFIO_PCI_RESET_CLOSE, pair_live_active_a_proven());
 	if(ret){faulted=true;last_result=ret;pair_live_release_forcewake();pair_live_contain();}
 	return ret;
 }
@@ -55,7 +55,7 @@ static int finish(void *context,enum vfio_pci_reset_reason reason,int reset_resu
 	bool live=reason!=VFIO_PCI_RESET_CLOSE;
 	bool master=pair_live_gpu_was_master();
 	int ret=reset_result;
-	if(!ret)ret=pair_hw_restore_audio(pin_value,freq_value,false,live);
+	if(!ret)ret=pair_hw_restore_audio(pin_value,freq_value,live);
 	pair_live_release_forcewake();
 	if(!ret && live && master)pci_set_master(g->pdev);
 	if(ret){faulted=true;pair_live_contain();}
@@ -112,13 +112,6 @@ static int guard_end(struct vfio_pci_core_device *g,enum vfio_pci_reset_reason r
 	return ret;
 }
 static const struct vfio_pci_reset_guard_ops reset_guard={guard_begin,guard_end};
-static const struct vfio_pci_device_ops gpu_pci_ops={.reset_guard=&reset_guard};
-static int init_dev(struct vfio_device *d)
-{
-	int ret=vfio_pci_core_init_dev(d);
-	if(!ret){to_live(d)->audio=to_live(d)->core.pdev->device==0x51c8;to_live(d)->core.disable_idle_d3=true;}
-	return ret;
-}
 static int open_dev(struct vfio_device *d)
 {
 	struct live_device *t=to_live(d);int ret;
@@ -140,7 +133,7 @@ static int open_dev(struct vfio_device *d)
 		}
 		gpu_opens++;
 	}else hda_opens++;
-	vfio_pci_core_finish_enable(&t->core);t->opened=true;
+	vfio_pci_core_finish_enable(&t->core);
 	pair_opened = gpu_opens != gpu_closes && hda_opens != hda_closes;
 	pr_debug("native private core open %s reset_works=%d\n",pci_name(t->core.pdev),t->core.reset_works);
 	if (!faulted) {
@@ -158,7 +151,6 @@ static void close_dev(struct vfio_device *d)
 	if(t->audio){
 		/* Windows shutdown/reboot can leave HDA in D3 before QEMU closes
 		 * its VFIO fd. Wake through the private core before D0-only MMIO.
-		 * The core helper takes memory_lock internally, before our exclusion.
 		 */
 		hda_close_power_before=t->core.pdev->current_state;
 		hda_close_pmcsr_before=0xffff;
@@ -191,7 +183,7 @@ static void close_dev(struct vfio_device *d)
 				pci_power_name(hda_close_power_after));
 		}
 	}
-	vfio_pci_core_close_device(d);t->opened=false;
+	vfio_pci_core_close_device(d);
 	if(t->audio)hda_closes++;else gpu_closes++;
 	pr_debug("private core close %s hda_stop=%d needs_reset=%d faulted=%d\n",pci_name(t->core.pdev),ret,t->core.needs_reset,faulted);
 	if (pair_opened && gpu_opens == gpu_closes && hda_opens == hda_closes) {
@@ -202,6 +194,8 @@ static void close_dev(struct vfio_device *d)
 			pr_info("pair closed, faulted=0\n");
 	}
 }
+/* Pair MMIO exclusion relies on denying asynchronous BAR writes, bus
+ * resets, DMA-BUF export and user-managed low-power sessions here. */
 static long ioctl_dev(struct vfio_device *d,unsigned int cmd,unsigned long arg)
 {
 	guard(mutex)(&operation_lock);
@@ -221,7 +215,7 @@ static ssize_t write_dev(struct vfio_device *d,const char __user *buf,size_t n,l
 static int mmap_dev(struct vfio_device *d,struct vm_area_struct *vma)
 {guard(mutex)(&operation_lock);return faulted?-EIO:vfio_pci_core_mmap(d,vma);}
 static const struct vfio_device_ops ops={
-	.name="pve-idisp-live",.init=init_dev,.release=vfio_pci_core_release_dev,
+	.name="pve-idisp-live",.init=vfio_pci_core_init_dev,.release=vfio_pci_core_release_dev,
 	.open_device=open_dev,.close_device=close_dev,.ioctl=ioctl_dev,.device_feature=feature,
 	.get_region_info_caps=vfio_pci_ioctl_get_region_info,.read=read_dev,.write=write_dev,.mmap=mmap_dev,
 	.request=vfio_pci_core_request,.match=vfio_pci_core_match,.match_token_uuid=vfio_pci_core_match_token_uuid,
@@ -240,8 +234,10 @@ static int probe(struct pci_dev *p,const struct pci_device_id *id)
 	if(!(pin_value&BIT(31)) || (pin_value&~0xb01ff1ffU) || freq_value!=0x8010)return -EINVAL;
 	t=vfio_alloc_device(live_device,core.vdev,&p->dev,&ops);
 	if(IS_ERR(t))return PTR_ERR(t);
+	t->audio = p->device == 0x51c8;
 	pci_set_drvdata(p,&t->core);
-	if(!t->audio)t->core.pci_ops=&gpu_pci_ops;
+	if (!t->audio)
+		t->core.reset_guard = &reset_guard;
 	ret=vfio_pci_core_register_device(&t->core);
 	if(ret)goto put;
 	ret=pair_mmio_publish(&t->core);
@@ -298,12 +294,11 @@ static int __init init(void)
 	if(confirm!=0x51c846a6)return -EPERM;
 	if(!strcmp(mode,"snapshot"))return pair_native_snapshot_init(confirm);
 	if(strcmp(mode,"guard"))return -EINVAL;
-	ret=vfio_pci_core_init();if(ret)return ret;
-	vfio_pci_core_set_params(false,false,true);
-	ret=pci_register_driver(&driver);if(ret)vfio_pci_core_cleanup();
+	ret=vfio_pci_init_perm_bits();if(ret)return ret;
+	ret=pci_register_driver(&driver);if(ret)vfio_pci_uninit_perm_bits();
 	return ret;
 }
-static void __exit cleanup(void){if(!strcmp(mode,"guard")){pci_unregister_driver(&driver);vfio_pci_core_cleanup();}}
+static void __exit cleanup(void){if(!strcmp(mode,"guard")){pci_unregister_driver(&driver);vfio_pci_uninit_perm_bits();}}
 module_init(init);module_exit(cleanup);
 MODULE_LICENSE("GPL");
 MODULE_VERSION(IDISP_VERSION);

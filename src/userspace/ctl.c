@@ -152,7 +152,7 @@ static int shell_dispatch(const char *mode, int argc, char **argv)
 #ifndef IDISP_TESTING
     if (geteuid()) { fprintf(stderr, "root required\n"); return 2; }
 #endif
-    char **args = calloc((size_t)argc + 4, sizeof(*args));
+    char **args = calloc((size_t)argc + 3, sizeof(*args));
     if (!args) return 1;
     args[0] = "/bin/bash";
     args[1] = IDISP_FUNCTIONS_PATH;
@@ -191,10 +191,9 @@ int main(int argc, char **argv)
         return shell_dispatch("admin", argc, argv);
     }
     if (argc == 3 && !strcmp(argv[1], "identity")) {
-        struct settings s = {0}; struct identity id;
-        if (strlen(argv[2]) >= sizeof(s.pidfile)) return 2;
-        strcpy(s.pidfile, argv[2]);
-        int rc = identity_current(&s, &id);
+        struct identity id;
+        if (strlen(argv[2]) >= PATH_MAX) return 2;
+        int rc = identity_current(argv[2], &id);
         if (rc < 0) return 1;
         printf("%ld %llu\n", (long)id.pid, id.start); return 0;
     }
@@ -205,8 +204,9 @@ int main(int argc, char **argv)
     }
     if (argc == 4 && !strcmp(argv[1], "descendant")) return descendant((pid_t)strtol(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
     if (argc == 3 && !strcmp(argv[1], "stop-token")) {
-        struct settings s = {.vmid = (unsigned)strtoul(argv[2], NULL, 10)}; char token[512];
-        if (s.vmid < 100 || stop_token(&s, token, sizeof(token))) return 1;
+        unsigned vmid = (unsigned)strtoul(argv[2], NULL, 10);
+        char token[512];
+        if (vmid < 100 || stop_token(vmid, token, sizeof(token))) return 1;
         puts(token); return 0;
     }
     if (strcmp(argv[1], "codec") && strcmp(argv[1], "pci-command") && strcmp(argv[1], "action")) {
@@ -218,7 +218,7 @@ int main(int argc, char **argv)
     if (argc == 4 && !strcmp(argv[1], "pci-command")) return pci_command(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "action")) {
         struct settings s; struct identity id; struct qmp q;
-        if (settings_load(argv[2], &s) || identity_current(&s, &id) != 1 || qmp_open(&q, &s, id)) return 1;
+        if (settings_load(argv[2], &s) || identity_current(s.pidfile, &id) != 1 || qmp_open(&q, &s, id)) return 1;
         int rc = (!strcmp(argv[3], "reset") || !strcmp(argv[3], "shutdown")) ? qmp_action(&q, argv[3]) : -1;
         qmp_close(&q); return rc ? 1 : 0;
     }
