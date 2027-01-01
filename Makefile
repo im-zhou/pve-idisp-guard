@@ -26,6 +26,8 @@ build/idisp-ctl-test: override CPPFLAGS += -DIDISP_FUNCTIONS_PATH='"$(CURDIR)/te
 build/idisp-ctl-test build/idisp-daemon-test build/test-tasks: override CPPFLAGS += -DIDISP_TESTING
 build/test-policy: tests/test-policy.c $(USER)/policy.c
 build/test-tasks: tests/test-tasks.c
+build/test-display: tests/test-display.c src/driver/pair_display.c src/driver/pair_display.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $< $(LDFLAGS) -o $@
 build/qmp-fixture: tests/qmp-fixture.c
 build:
 	mkdir -p build
@@ -33,7 +35,8 @@ export TMPDIR := $(CURDIR)/build
 $(PROGRAMS): $(USER)/common.c $(USER)/guard.h
 $(PROGRAMS) build/qmp-fixture: | build
 	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) -I$(USER) -ffunction-sections $(filter %.c,$^) $(LDFLAGS) -Wl,--gc-sections $(JSON_C_LIBS) -o $@
-check: userspace build/test-policy build/test-tasks build/idisp-ctl-test
+check: userspace build/test-display build/test-policy build/test-tasks build/idisp-ctl-test
+	./build/test-display
 	./build/test-policy
 	./build/test-tasks
 	bash tests/test-shell.sh

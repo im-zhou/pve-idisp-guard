@@ -2,7 +2,7 @@
 /* ADL-P only. CPU MMIO excluded by the private VFIO pair guard before entry.
  * GuC reset uses the exact native gen11 GuC domain, not full GT/display reset.
  * All five native-discovered engines must report STOP_RING + MODE_IDLE.
- * PW_A video is retained; only the independent PW2 audio branch is quiesced.
+ * Keep A/DDI-A/SST video, blank other independent links on real close.
  */
 #define pr_fmt(fmt) "pve_live_quiesce: " fmt
 #include <linux/module.h>
@@ -13,8 +13,11 @@
 #include <linux/ktime.h>
 #include "pair_live_quiesce.h"
 #include "pair_rebuild.h"
+#include "pair_display.h"
+#include "pair_hw.h"
 static unsigned int calls,phase,guc_before,guc_after,guc_domain_writes,engine_stops;
 static unsigned int hda_stops,hda_active_stops,audio_frames,active_a_calls,last_corb,last_rirb,last_streams;
+static unsigned int active_pipes;
 static unsigned int pipe_a_before,pw_before,pw_after,audio_pin_before,audio_pin_after;
 static int result=-999;
 static unsigned int acquire_stage;
@@ -39,7 +42,7 @@ module_param_named(live_failed_engine,failed_engine,uint,0444);
 #define P(n) module_param_named(live_##n,n,uint,0444)
 P(calls);P(phase);P(guc_before);P(guc_after);P(guc_domain_writes);P(engine_stops);
 P(hda_stops);P(hda_active_stops);P(audio_frames);P(active_a_calls);P(last_corb);P(last_rirb);P(last_streams);
-P(pipe_a_before);P(pw_before);P(pw_after);P(audio_pin_before);P(audio_pin_after);
+P(active_pipes);P(pipe_a_before);P(pw_before);P(pw_after);P(audio_pin_before);P(audio_pin_after);
 module_param_named(live_prepare_result,result,int,0444);
 struct target {struct pci_dev *g,*h;void __iomem *gm,*hm;bool gl,hl;};
 static bool owner(struct pci_dev *p,u16 id)
@@ -88,12 +91,12 @@ static int stop_hda(struct target *t)
 {
 	void __iomem *h=t->hm;
 	u32 gctl=readl(h+8),v,a,b;
-	u16 cap;u8 ctrl;unsigned int n,i;
+	u8 ctrl;unsigned int n,i;
 	int ret=0;
 	hda_stops++;
 	if(gctl==~0U)return -EIO;
 	if(!(gctl&1)){pci_clear_master(t->h);return 0;}
-	cap=readw(h);n=((cap>>12)&15)+((cap>>8)&15)+((cap>>3)&31);
+	n = pair_hda_streams(h);
 	if(!n || n>30)return -EINVAL;
 	last_corb=readb(h+0x4c);last_rirb=readb(h+0x5c);last_streams=0;
 	writel(0,h+0x20);readl(h+0x20);
@@ -130,18 +133,6 @@ int pair_live_hda_stop(void)
 		       ret, acquire_stage, acquire_hda_power);
 	release(&t);return ret;
 }
-static int wait_frame(void __iomem *g)
-{
-	u32 start=readl(g+0x70040),v,conf;u64 deadline=ktime_get_ns()+100000000ULL;
-	do{
-		conf=readl(g+0x70008);
-		if((conf&0xc0000000)!=0xc0000000)return -ESTALE;
-		v=readl(g+0x70040);
-		if(v!=start){if((u32)(v-start)>1024)return -ESTALE;audio_frames++;return 0;}
-		usleep_range(50,100);
-	}while(ktime_get_ns()<deadline);
-	return -ETIMEDOUT;
-}
 static int stop_firmware_and_engines(void __iomem *g)
 {
 	u32 value,old;unsigned int i,j;int ret;
@@ -176,9 +167,9 @@ static int stop_firmware_and_engines(void __iomem *g)
 	}
 	phase=4;
 	/* No GT/DSB producer may submit another display update after this. */
-	for(i=0;i<4;i++){
-		u32 pw=readl(g+0x45404);
-		if(!(pw&BIT((i+5)*2)))continue;
+	for(i=0;i<PAIR_PIPES;i++){
+		u32 pw=readl(g+PAIR_PW);
+		if(!(pw&PIPE_POWER(i)))continue;
 		for(j=0;j<3;j++){
 			u32 reg=0x70b08+i*0x1000+j*0x100;
 			ret=readl_poll_timeout(g+reg,value,!(value&1),10,100000);if(ret)return ret;
@@ -208,13 +199,16 @@ static int stop_firmware_and_engines(void __iomem *g)
 	usleep_range(1000,1500);
 	return 0;
 }
-int pair_live_prepare(bool closing,u32 native_freq)
+int pair_live_prepare(bool closing,bool real_reset,u32 native_freq)
 {
-	struct target t={};u32 pw,func,conf,value;unsigned int i;int ret;
+	struct pair_display display;
+	struct target t = {};
+	u32 pw, value;
+	int ret, plan;
 	bool parent_wake_failed = false;
 	calls++;active_a=false;phase=1;
 	ret=acquire(&t,true);if(ret)goto out;
-	pw_before=pw=readl(t.gm+0x45404);
+	pw_before=pw=readl(t.gm+PAIR_PW);
 	if(pw==~0U){ret=-EIO;goto out;}
 	if((pw&5)!=5 && closing){
 		ret=pair_wake_audio_for_close(t.gm,native_freq);
@@ -224,9 +218,9 @@ int pair_live_prepare(bool closing,u32 native_freq)
 			goto out;
 		}
 		close_parent_wakes++;
-		pw=readl(t.gm+0x45404);
+		pw=readl(t.gm+PAIR_PW);
 	}
-	if(!(pw&1)){ret=-EIO;goto out;}
+	if(pw==~0U || !(pw&1)){ret=-EIO;goto out;}
 	if(!closing && (readl(t.hm+8)&1)){
 		/* A live GPU-only reset cannot silently discard a running HDA
          * guest controller. Supported boundaries are device opening and full
@@ -234,38 +228,51 @@ int pair_live_prepare(bool closing,u32 native_freq)
 		 */
 		if((readb(t.hm+0x4c)|readb(t.hm+0x5c))&2){ret=-EBUSY;goto out;}
 	}
-	for(i=1;i<4;i++)if((pw&BIT((i+5)*2)) &&
-		(readl(t.gm+0x70008+i*0x1000)&0xc0000000)){ret=-EOPNOTSUPP;goto out;}
-	pipe_a_before=conf=(pw&BIT(10))?readl(t.gm+0x70008):0;
-	if(conf&0xc0000000){
-		func=readl(t.gm+0x60400);
-		if((conf&0xc0000000)!=0xc0000000 ||
-		   (func&(BIT(31)|0x78000000U|0x07000000U))!=(BIT(31)|0x08000000U|0x02000000U)){
-			ret=-EOPNOTSUPP;goto out;
-		}
-		active_a=true;
+	ret = pair_display_scan(t.gm, &display);
+	active_pipes=display.active;pipe_a_before=display.conf[0];
+	/* On close an unsupported route must not bypass GT and HDA stops. */
+	if (ret && (!closing || ret != -EOPNOTSUPP))
+		goto out;
+	plan = ret ?: (int)pair_display_plan(&display);
+	/* Never blank on an in-guest GPU-only reset or a dry exercise. */
+	if(plan==PAIR_RESET_BLANK && (!closing || !real_reset)){
+		pr_err("active display needs VM teardown, pipes=%#x\n", display.active);
+		ret=-EBUSY;goto out;
 	}
 	ret=stop_firmware_and_engines(t.gm);if(ret)goto out;
 	pci_clear_master(t.g); /* After the real hardware stop acknowledgments. */
 	ret=stop_hda(&t);if(ret)goto out;
 	phase=6;
-	if(active_a){
+	if(plan<0){ret=plan;goto out;}
+	ret=pair_display_unchanged(t.gm,&display);if(ret)goto out;
+	if(plan==PAIR_RESET_BLANK){
+		ret=pair_display_blank(t.gm,&display);
+		if(ret){
+			pr_err("display shutdown failed pipes=%#x func=%08x/%08x/%08x/%08x rc=%d\n",
+			       display.active,display.func[0],display.func[1],display.func[2],display.func[3],ret);
+			goto out;
+		}
+		pr_info("display shutdown verified pipes=%#x\n",display.active);
+	}else if(plan==PAIR_RESET_RETAIN_A){
 		u32 c=readl(t.gm+0x65000);
 		writel((c&~0x2ff0fff0U)|0x30000000U,t.gm+0x65000);readl(t.gm+0x65000);
 		audio_pin_before=readl(t.gm+0x650c0);
 		writel(audio_pin_before&~1U,t.gm+0x650c0);readl(t.gm+0x650c0);
-		ret=wait_frame(t.gm);if(ret)goto out;
-		ret=wait_frame(t.gm);if(ret)goto out;
+		ret=pair_display_frame(t.gm,&display);if(ret)goto out;
+		ret=pair_display_frame(t.gm,&display);if(ret)goto out;
+		audio_frames+=2;
 		writel(readl(t.gm+0x650c0)&~4U,t.gm+0x650c0);
 		audio_pin_after=readl(t.gm+0x650c0);
 		if(audio_pin_after&5){ret=-EIO;goto out;}
-		active_a_calls++;
+		active_a=true;active_a_calls++;
 	}
 	phase=7;
-	if(readl(t.gm+0xc000)==~0U || !(readl(t.gm+0xc000)&1)){ret=-EIO;goto out;}
-	pw_after=readl(t.gm+0x45404);
-	if((pw_after&BIT(10))!=(pw_before&BIT(10))){ret=-ESTALE;goto out;}
-	if(pci_read_config_dword(t.g,PCI_COMMAND,&value) || (value&PCI_COMMAND_MASTER)){ret=-EIO;goto out;}
+	value=readl(t.gm+0xc000);
+	if(value==~0U || !(value&1)){ret=-EIO;goto out;}
+	pw_after=readl(t.gm+PAIR_PW);
+	if(pw_after==~0U || ((pw_after^pw_before)&PIPE_POWER(0))){ret=-ESTALE;goto out;}
+	if(pci_read_config_dword(t.g,PCI_COMMAND,&value) || (value&PCI_COMMAND_MASTER) ||
+	   pci_read_config_dword(t.h,PCI_COMMAND,&value) || (value&PCI_COMMAND_MASTER)){ret=-EIO;goto out;}
 	ret=0;
 out:
 	result=ret;release(&t);
@@ -303,8 +310,12 @@ void pair_live_contain(void)
 	for(i=0;i<2;i++){
 		p=pci_get_domain_bus_and_slot(0,0,i?PCI_DEVFN(31,3):PCI_DEVFN(2,0));
 		if(p && p->dev.driver && !strcmp(p->dev.driver->name,"pve-idisp-live")){
-			pci_read_config_word(p,PCI_COMMAND,&c);
-			pci_write_config_word(p,PCI_COMMAND,c&~(PCI_COMMAND_MASTER|PCI_COMMAND_MEMORY));
+			u16 mask=PCI_COMMAND_MASTER|PCI_COMMAND_MEMORY;
+
+			if(pci_read_config_word(p,PCI_COMMAND,&c) ||
+			   pci_write_config_word(p,PCI_COMMAND,c&~mask) ||
+			   pci_read_config_word(p,PCI_COMMAND,&c) || (c&mask))
+				pci_err(p,"cannot verify containment, keep device isolated\n");
 		}
 		if(p)pci_dev_put(p);
 	}

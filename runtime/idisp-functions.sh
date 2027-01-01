@@ -542,10 +542,14 @@ update_complete() {
         fail 'driver update incomplete, keep passthrough VMs stopped and verify the loaded module before retrying'
 }
 guard() {
+    local p=/sys/module/$MODULE/parameters
     update_complete
     kernel_ok; profile_ok; artifact_ok
-    if [[ -d /sys/module/$MODULE ]]; then
-        [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'loaded module is not the enrolled guard interface'
+    if [[ -d /sys/module/$MODULE || -e $BOOT_STATE/owner ]]; then
+        [[ $(cat "$p/mode") == guard ]] || fail 'loaded module is not the enrolled guard interface'
+    fi
+    if [[ -e $BOOT_STATE/owner ]]; then
+        [[ $(cat "$p/faulted") == N ]] || fail 'private driver fault latch set'
     fi
     if ! cmp -s "$VM_CONFIG" "$STATE_DIR/expected-vm.conf"; then
         vm_config_matches "$STATE_DIR/expected-vm.conf" "$VM_CONFIG" runtime ||
@@ -562,15 +566,36 @@ pair_available() {
     [[ ! -e $BOOT_STATE/owner && ! -L $BOOT_STATE/owner ]] || fail 'PCI pair still assigned to a VM'
 }
 pair_owned() {
-    root_file_ok "$BOOT_STATE/owner"
+    root_file_ok "$BOOT_STATE/owner" || return 1
     [[ $(cat "$BOOT_STATE/owner") == "$VMID" ]] || fail "PCI pair not assigned to VM $VMID"
+}
+release_allowed() {
+    # PVE can run post-stop while the last VFIO close is still in progress.
+    # Wait only for a pending close, never retry a fault or unreadable state.
+    local p=/sys/module/$MODULE/parameters device opens closes tries=40
+    [[ $(cat "$p/mode") == guard ]] || return 1
+    for device in gpu hda; do
+        opens=$(cat "$p/${device}_opens") || return 1
+        [[ $opens =~ ^[0-9]+$ ]] || return 1
+        while :; do
+            closes=$(cat "$p/${device}_closes") || return 1
+            [[ $opens == "$closes" ]] && break
+            [[ $closes =~ ^[0-9]+$ && $(cat "$p/faulted") == N ]] || return 1
+            (( 10#$opens == 10#$closes + 1 && tries-- > 0 )) || return 1
+            sleep 0.05 || return 1
+            [[ $(cat "$p/${device}_opens") == "$opens" ]] || return 1
+        done
+        # Zero opens is valid for a pre-start rollback before QEMU took the pair.
+        if [[ $device == gpu && $opens != 0 ]]; then
+            [[ $(cat "$p/last_result") == 0 ]] || return 1
+        fi
+    done
+    [[ $(cat "$p/faulted") == N ]]
 }
 live() {
     guard "${1:-}"
     pair_owned
     [[ $(owner "$GPU_BDF") == "$DRIVER" && $(owner "$HDA_BDF") == "$DRIVER" ]] || fail 'VM does not own the enrolled pair'
-    [[ $(cat /sys/module/"$MODULE"/parameters/faulted) == N ]] || fail 'private driver fault latch set'
-    [[ $(cat /sys/module/"$MODULE"/parameters/mode) == guard ]] || fail 'private module is not in guard mode'
 }
 native_idle() {
     [[ $(owner "$GPU_BDF") == i915 ]] || fail 'native i915 required'
@@ -592,18 +617,6 @@ codec_wait() {
     printf '%s\n' "$response"
     return 1
 }
-# Compare the same boot, VM set, configurations and process identities before
-# and after handoff without copying other guests' configurations into history.
-other_vm_state() {
-    local conf id hash identity LC_ALL=C
-    printf 'boot %s\n' "$BOOT_ID"
-    for conf in "${VM_CONFIG%/*}"/*.conf; do
-        id=${conf##*/}; id=${id%.conf}; [[ $id == "$VMID" ]] && continue
-        hash=$(sha256sum < "$conf") || return 1
-        identity=$("$CTL" identity "/run/qemu-server/$id.pid") || return 1
-        printf '%s %s %s\n' "$id" "${hash%% *}" "$identity"
-    done
-}
 kernel_log_tail() {
     dmesg | tail -c 262144 > "$1"
 }
@@ -611,20 +624,20 @@ snapshot() {
     local dest=$1 d p
     [[ ${dest%/*} == "$SNAP_DIR/attempt" && ${dest##*/} =~ ^[0-9]{19}-[a-zA-Z0-9]{8}$ && ! -L $dest ]] || fail 'invalid evidence path'
     mkdir -m 700 -p "$dest"
+    printf '%s\n' "$BOOT_ID" > "$dest/boot-id"
     kernel_log_tail "$dest/dmesg.txt"
     cp "$VM_CONFIG" "$dest/vm.conf"
     mkdir -m 700 -p "$dest/parameters"
     for p in /sys/module/"$MODULE"/parameters/*; do [[ ${p##*/} == exercise ]] || cat "$p" > "$dest/parameters/${p##*/}"; done
     for d in "${DEVICES[@]}"; do printf '%s %s\n' "$d" "$(owner "$d")"; done > "$dest/owners.txt"
-    other_vm_state > "$dest/other-vms.txt"
 }
 health() {
     local dest=$1
-    guard; stopped; native_owners || fail 'native owners not restored'
+    guard
+    [[ $(cat "$dest/boot-id") == "$BOOT_ID" ]] || fail 'cannot verify host boot ID'
+    stopped; native_owners || fail 'native owners not restored'
     native_idle > "$dest/native-engines.txt"
     codec > "$dest/native-codecs.json"
-    other_vm_state | diff -u --label before --label current "$dest/other-vms.txt" - ||
-        fail 'cannot verify unchanged host boot and other VMs'
 }
 capture_native_policy() {
     local d name
@@ -759,13 +772,21 @@ handoff() {
     for d in "$HDA_BDF" "$GPU_BDF"; do printf '%s\n' "$DRIVER" > "/sys/bus/pci/devices/$d/driver_override"; bind_device "$d" "$DRIVER"; done
 }
 restore_native() {
-    kernel_ok; stopped
+    kernel_ok || return 1
+    stopped || return 1
     if [[ ! -e $BOOT_STATE/owner && ! -L $BOOT_STATE/owner ]]; then
         native_owners || fail 'missing PCI pair owner'
         return
     fi
-    pair_owned
+    pair_owned || return 1
+    # Covers post-stop, failed pre-start and manual restore. Keep the owner,
+    # both driver overrides and both bindings intact on any refusal.
+    if ! release_allowed; then
+        fail "VM $VMID: guard faulted, still busy or unreadable. PCI pair retained, native rebind blocked. Check kernel log before recovery."
+        return 1
+    fi
     restore_devices
+    native_owners || return 1
     rm -- "$BOOT_STATE/owner"
 }
 restore_devices() {
@@ -1303,7 +1324,7 @@ runtime_main() {
         restore) restore_native ;;
         unlock-check) guard; if [[ $("$CTL" identity "$PID_FILE") == '0 0' ]]; then native_owners; native_idle > /dev/null; codec > /dev/null; else live; fi ;;
         start)
-            guard; stopped; native_owners
+            guard; stopped; pair_available; native_owners
             [[ $("$CTL" stop-token "$VMID") == "$arg" ]] || exit 75
             read -r launcher_pid launcher_start < <("$CTL" proc "$BASHPID")
             local tmpfd attempt_tmp

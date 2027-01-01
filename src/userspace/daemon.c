@@ -102,7 +102,7 @@ static int recover(const struct settings *s, struct policy *p, const char *state
     char detail[100]; snprintf(detail, sizeof(detail), "delay=%u recent=%u limit=%u", delay, p->count, s->limit);
     event_log(s, "reset-request", detail, "Reset requested, waiting %us (%u/%u starts used in %us)",
               delay, p->count, s->limit, s->window);
-    if (runtime_call(s, "snapshot", dir, log)) return latch(s, p, state_path, "snapshot-or-scope-failed");
+    if (runtime_call(s, "snapshot", dir, log)) return latch(s, p, state_path, "snapshot-failed");
     while (!stopping) {
         struct identity now;
         int present = identity_current(s->pidfile, &now);

@@ -43,9 +43,11 @@ static struct live_device *to_live(struct vfio_device *d)
 {return container_of(d,struct live_device,core.vdev);}
 static int prepare(void *context,enum vfio_pci_reset_reason reason)
 {
-	int ret=pair_live_prepare(reason==VFIO_PCI_RESET_CLOSE,freq_value);
+	bool closing = reason == VFIO_PCI_RESET_CLOSE;
+	int ret = pair_live_prepare(closing, !exercise_running, freq_value);
+
 	if (!ret)
-		ret = pair_hw_prepare(reason == VFIO_PCI_RESET_CLOSE, pair_live_active_a_proven());
+		ret = pair_hw_prepare(closing, pair_live_active_a_proven());
 	if(ret){faulted=true;last_result=ret;pair_live_release_forcewake();pair_live_contain();}
 	return ret;
 }
@@ -93,13 +95,13 @@ static int guard_end(struct vfio_pci_core_device *g,enum vfio_pci_reset_reason r
 {
 	int ret=pair_mmio_end(g,reason,result);
 	guard_ends[reason]++;
-	if(!ret && !exercise_running)real_reset_passes++;
 	if (ret) {
 		faulted = true;
 		if (reason != VFIO_PCI_RESET_CLOSE || exercise_running)
 			pr_err("GPU %s reset/restore failed reset=%d rc=%d faulted=1\n",
 			       reset_name(reason), result, ret);
 	} else if (!exercise_running && !faulted) {
+		real_reset_passes++;
 		/* A successful end includes the display codec query and final link state. */
 		if (reason == VFIO_PCI_RESET_IOCTL) {
 			pr_info("GPU ioctl reset OK\n");
@@ -184,6 +186,11 @@ static void close_dev(struct vfio_device *d)
 		}
 	}
 	vfio_pci_core_close_device(d);
+	/* VFIO restores saved PCI_COMMAND during close, including after a
+	 * refused reset. Contain again before publishing the close count.
+	 */
+	if (faulted)
+		pair_live_contain();
 	if(t->audio)hda_closes++;else gpu_closes++;
 	pr_debug("private core close %s hda_stop=%d needs_reset=%d faulted=%d\n",pci_name(t->core.pdev),ret,t->core.needs_reset,faulted);
 	if (pair_opened && gpu_opens == gpu_closes && hda_opens == hda_closes) {
