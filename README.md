@@ -8,7 +8,14 @@ Targets Alder Lake-P `8086:46a6` + `8086:51c8` with DKMS. Use independent HDMI o
 
 ## Validation
 
-0.7.7 on Windows 11, kernel `7.0.14-25-pve`, `pve-qemu-kvm 11.0.3-4`. USB-C DP-SST (TC3) plus an HDMI dummy plug (DDI A).
+**0.8.0** passed isolated DKMS builds against both sets of PVE headers. On each host, diskless QEMU instances exited normally without a restart, cold-started once on `system_reset` and locked recovery on a simulated start failure. These tests used a stand-in for the PVE start command and left passthrough devices in place.
+
+| PVE | Kernel | pve-qemu-kvm | Hardware checks |
+| --- | --- | --- | --- |
+| 9.3.1 | `7.0.14-37-pve` | `11.1.3-7` | Single DP-SST (DDI A). The running 0.7.2 driver passed the new live check. Windows reported healthy display and audio devices |
+| 9.2.21 | `7.0.14-25-pve` | `11.0.3-4` | USB-C DP-SST (TC3) and HDMI dummy plug (DDI A). Native drivers bound, both ELDs valid, codec returned `0x8086281c` |
+
+The following Windows 11 passthrough tests ran on the second host with **0.7.7**. The kernel reset code is unchanged in 0.8.0.
 
 | Dual-display test | Result |
 | --- | --- |
@@ -27,7 +34,7 @@ On Linux, `make check` covers simulated display and reset paths, policy, CLI, ho
 - Normal shutdown, QMP disconnect and a BSOD without a restart request do not trigger recovery. Start manually after `qm stop`. PVE handles `qm reboot`.
 - The default limit is three starts in 600 seconds, with 5–120 seconds of backoff. A failed health check or an exhausted budget locks recovery.
 
-If reset fails, devices remain open or guard status is unknown, the hook keeps the devices isolated and blocks the next start. The host display may stay dark. Check `journalctl -k -b` and `hook-post-stop` before unlocking. Leave the owner marker and driver bindings intact.
+If reset fails, devices remain open or guard status is unknown, the hook keeps the devices isolated and blocks the next start. Starting a VM cannot clear a driver fault, even if the owner marker is missing. The host display may stay dark. Check `journalctl -k -b` and `hook-post-stop` before unlocking. Leave the owner marker and driver bindings intact.
 
 ## Operations
 

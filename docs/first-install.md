@@ -2,7 +2,7 @@
 
 [中文](first-install.zh-CN.md) · [README](../README.md) · [WinRE DMAR](#winre-dmar)
 
-Proxmox VE 9 (x86_64). Reference kernel `7.0.14-32-pve`. Replace `200` with your VMID.
+Proxmox VE 9 (x86_64). Builds verified against `7.0.14-25-pve` and `7.0.14-37-pve`. Replace `200` with your VMID.
 
 | Device | PCI address | Hardware ID |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ Proxmox VE 9 (x86_64). Reference kernel `7.0.14-32-pve`. Replace `200` with your
 
 ## Preparation
 
-- Stop the VM. Check `qm config 200 --current 1` against the table and confirm native driver ownership on the host.
+- Stop the VM. Check `qm config 200 --current 1` against the table and confirm native driver ownership on the host. Use one full PCI address per entry, optionally followed by comma-separated options. If only the GPU is configured, add `hostpci1` first.
 - The HDA IOMMU group should contain only `00:1f.0`, `.3`, `.4` and `.5`. SMBus and SPI drivers are unbound during passthrough.
 - Enable `snippets` on `local` storage with symlink support. Integrate any existing hook before `activate`, which changes `hostpci0`, `hostpci1`, `args` and `hookscript`.
 

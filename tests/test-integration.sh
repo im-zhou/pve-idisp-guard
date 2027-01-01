@@ -5,7 +5,6 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 base=$(mktemp -d "$PWD/build"/qmp.XXXXXXXX)
-echo "Integration evidence: $base"
 controller= fixture=
 cleanup() {
     [[ -z $controller ]] || { kill -TERM "$controller" 2>/dev/null || true; wait "$controller" 2>/dev/null || true; }
@@ -13,7 +12,7 @@ cleanup() {
         fixture=$(cat "$case_dir/vm.pid"); kill -TERM "$fixture" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT
+trap 'rc=$?; cleanup; if (( rc )); then echo "Integration evidence: $base" >&2; else rm -rf -- "$base"; fi' EXIT
 wait_for() {
     local n=0
     until "$@"; do ((n+=1)); (( n < 100 )) || { echo 'fixture wait timeout' >&2; return 1; }; sleep .1; done
@@ -30,7 +29,6 @@ setup() {
     cat > "$case_dir/runtime" <<'STUB'
 #!/bin/bash
 set -euo pipefail
-b=$(dirname -- "$3")
 # argv: --config /case/config ACTION [ARG]
 b=$(dirname -- "$2")
 echo "$3" >> "$b/calls"

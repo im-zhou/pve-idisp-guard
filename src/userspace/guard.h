@@ -39,7 +39,14 @@ void event_log(const struct settings *, const char *, const char *, const char *
     __attribute__((format(printf, 4, 5)));
 int runtime_call(const struct settings *, const char *, const char *, const char *);
 int stop_token(unsigned, char *, size_t);
-bool reset_intent(json_object *);
+/* Strings borrow the JSON frame's lifetime. A missing guest flag is distinct from false. */
+struct qmp_event {
+    const char *name, *reason;
+    enum { UNKNOWN_SOURCE, HOST, GUEST } source;
+};
+const char *qmp_token(json_object *, const char *);
+struct qmp_event parse_event(json_object *);
+bool reset_intent(struct qmp_event);
 unsigned policy_delay(const struct policy *, const struct settings *);
 void policy_prune(struct policy *, uint64_t, unsigned);
 int policy_reserve(struct policy *, const struct settings *, uint64_t);

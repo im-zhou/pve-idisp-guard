@@ -4,17 +4,37 @@
 #include <stdio.h>
 #include <string.h>
 
-bool reset_intent(json_object *obj)
+/* QMP names and reasons are short identifiers. Never pass arbitrary strings,
+ * control characters or serialized objects through to the journal. */
+const char *qmp_token(json_object *obj, const char *key)
 {
-    json_object *event, *data, *reason, *guest;
-    if (!obj || !json_object_object_get_ex(obj, "event", &event) ||
-        !json_object_is_type(event, json_type_string) || strcmp(json_object_get_string(event), "SHUTDOWN") ||
-        !json_object_object_get_ex(obj, "data", &data) ||
-        !json_object_object_get_ex(data, "reason", &reason) || !json_object_is_type(reason, json_type_string) ||
-        !json_object_object_get_ex(data, "guest", &guest) || !json_object_is_type(guest, json_type_boolean)) return false;
-    const char *r = json_object_get_string(reason);
-    return (!strcmp(r, "guest-reset") && json_object_get_boolean(guest)) ||
-           (!strcmp(r, "host-qmp-system-reset") && !json_object_get_boolean(guest));
+    json_object *value;
+    if (!json_object_object_get_ex(obj, key, &value) || !json_object_is_type(value, json_type_string))
+        return NULL;
+    const char *text = json_object_get_string(value);
+    size_t len = json_object_get_string_len(value);
+    if (!len || len > 64 || strspn(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != len)
+        return NULL;
+    return text;
+}
+
+struct qmp_event parse_event(json_object *obj)
+{
+    struct qmp_event event = {.name = qmp_token(obj, "event")};
+    json_object *data, *guest;
+    if (json_object_object_get_ex(obj, "data", &data) && json_object_is_type(data, json_type_object)) {
+        event.reason = qmp_token(data, "reason");
+        if (json_object_object_get_ex(data, "guest", &guest) && json_object_is_type(guest, json_type_boolean))
+            event.source = json_object_get_boolean(guest) ? GUEST : HOST;
+    }
+    return event;
+}
+
+bool reset_intent(struct qmp_event event)
+{
+    if (!event.name || strcmp(event.name, "SHUTDOWN") || !event.reason) return false;
+    return (event.source == GUEST && !strcmp(event.reason, "guest-reset")) ||
+           (event.source == HOST && !strcmp(event.reason, "host-qmp-system-reset"));
 }
 
 unsigned policy_delay(const struct policy *p, const struct settings *s)

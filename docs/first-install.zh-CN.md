@@ -2,7 +2,7 @@
 
 [English](first-install.md) · [返回 README](../README.zh-CN.md) · [WinRE DMAR](#winre-dmar)
 
-PVE 9（x86_64），参考内核 `7.0.14-32-pve`。将 `200` 换成实际 VMID。
+PVE 9（x86_64），已验证构建的内核为 `7.0.14-25-pve` 和 `7.0.14-37-pve`。将 `200` 换成实际 VMID。
 
 | 设备 | PCI 地址 | 硬件 ID |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ PVE 9（x86_64），参考内核 `7.0.14-32-pve`。将 `200` 换成实际 VMID�
 
 ## 准备
 
-- 关闭 VM，用 `qm config 200 --current 1` 按表核对直通配置，确认设备已归还宿主机原生驱动。
+- 关闭 VM，用 `qm config 200 --current 1` 按表核对直通配置，确认设备已归还宿主机原生驱动。每项只填一个完整 PCI 地址，可在逗号后附加选项。仅直通核显时，须先单独配置 `hostpci1`。
 - HDA 的 IOMMU 组应仅含 `00:1f.0`、`.3`、`.4`、`.5`。直通期间会解绑 SMBus 和 SPI 驱动。
 - `local` 存储须启用 `snippets` 并支持符号链接。已有 hook 需先整合。`activate` 会修改 `hostpci0`、`hostpci1`、`args` 和 `hookscript`。
 

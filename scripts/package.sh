@@ -8,6 +8,6 @@ version=$(cat VERSION)
 [[ -z $(git status --porcelain) ]] || { echo 'Commit source changes before packaging' >&2; exit 1; }
 bash scripts/check-public.sh
 mkdir -p dist
-git archive --format=tar --prefix="pve-idisp-guard-$version/" HEAD | gzip -n > "dist/pve-idisp-guard-$version.tar.gz"
+git -c tar.umask=0022 archive --format=tar --prefix="pve-idisp-guard-$version/" HEAD | gzip -n > "dist/pve-idisp-guard-$version.tar.gz"
 (cd dist && sha256sum "pve-idisp-guard-$version.tar.gz" > SHA256SUMS)
 printf 'Source archive and checksum written to %s/dist\n' "$root"

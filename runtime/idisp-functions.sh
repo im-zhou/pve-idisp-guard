@@ -547,9 +547,7 @@ guard() {
     kernel_ok; profile_ok; artifact_ok
     if [[ -d /sys/module/$MODULE || -e $BOOT_STATE/owner ]]; then
         [[ $(cat "$p/mode") == guard ]] || fail 'loaded module is not the enrolled guard interface'
-    fi
-    if [[ -e $BOOT_STATE/owner ]]; then
-        [[ $(cat "$p/faulted") == N ]] || fail 'private driver fault latch set'
+        [[ $(cat "$p/faulted") == N ]] || fail 'private driver fault latch set or unreadable'
     fi
     if ! cmp -s "$VM_CONFIG" "$STATE_DIR/expected-vm.conf"; then
         vm_config_matches "$STATE_DIR/expected-vm.conf" "$VM_CONFIG" runtime ||
@@ -741,8 +739,8 @@ load_module() {
 }
 bind_device() { [[ $(owner "$1") == none ]] || fail 'device is already bound'; printf '%s\n' "$1" > "/sys/bus/pci/drivers/$2/bind"; [[ $(owner "$1") == "$2" ]]; }
 unbind_device() { local driver; driver=$(owner "$1"); [[ $driver == none ]] || printf '%s\n' "$1" > "/sys/bus/pci/drivers/$driver/unbind"; [[ $(owner "$1") == none ]]; }
+# Called under the pre-start lock after guard and pair_available.
 handoff() {
-    guard
     if [[ $MODULE_ORIGIN == dkms-installed ]]; then
         stopped; native_owners || fail 'native owners required'
         cache_dkms_module
@@ -750,14 +748,8 @@ handoff() {
     fi
     prepare_boot; stopped; native_owners || fail 'native owners required'
     native_idle > /dev/null; codec > /dev/null
-    if [[ -d /sys/module/$MODULE ]]; then
-        if [[ $(cat /sys/module/"$MODULE"/parameters/faulted) == Y ]]; then
-            module_unused; native_idle > /dev/null; codec > /dev/null; kernel_ok; stopped
-            rmmod "$MODULE"; load_module
-            module_unused; codec > /dev/null
-            for p in gpu_opens hda_opens real_reset_passes unexpected_notifies; do [[ $(cat /sys/module/"$MODULE"/parameters/"$p") == 0 ]] || fail 'unexpected activity after private reload'; done
-        fi
-    else load_module; fi
+    # A fault latch must survive a start attempt, even without an owner file.
+    [[ -d /sys/module/$MODULE ]] || load_module
     local rc d
     if compgen -G '/dev/snd/*' > /dev/null; then rc=0; fuser /dev/snd/* >/dev/null 2>&1 || rc=$?; [[ $rc == 1 ]] || fail 'sound devices busy or fuser failed'; fi
     if compgen -G '/dev/mtd*' > /dev/null; then rc=0; fuser /dev/mtd* >/dev/null 2>&1 || rc=$?; [[ $rc == 1 ]] || fail 'MTD devices busy or fuser failed'; fi
@@ -1124,6 +1116,13 @@ dkms_install() (
     printf 'Verified DKMS installation. Logs: %s/dkms\n' "$DRIVER_DIR/snapshots"
 )
 api_config() { pvesh get "/nodes/$(basename "$(readlink -f /etc/pve/local)")/qemu/$VMID/config" --output-format json; }
+# Match a single device exactly before changing any PVE configuration.
+keep_driver() {
+    jq -er --arg key "$2" --arg bdf "$3" '
+        .[$key] | strings | split(",") | select(.[0] == $bdf) |
+        map(select(startswith("driver=") | not)) + ["driver=keep"] | join(",")
+    ' <<< "$1" || fail "$2 must specify $3"
+}
 install_hook() {
     local hook_id=$1 hook hook_path
     hook_path=$(pvesm path "$hook_id")
@@ -1252,7 +1251,8 @@ admin_main() (
             local before after gpu hda args digest channel hook_id
             before=$(api_config)
             jq -e 'has("lock") | not' <<< "$before" >/dev/null || fail 'PVE VM configuration lock present'
-            [[ $(jq -er .hostpci0 <<< "$before") == "$GPU_BDF"* && $(jq -er .hostpci1 <<< "$before") == "$HDA_BDF"* ]] || fail 'hostpci0/hostpci1 differ from enrolled pair'
+            gpu=$(keep_driver "$before" hostpci0 "$GPU_BDF")
+            hda=$(keep_driver "$before" hostpci1 "$HDA_BDF")
             [[ -z $(jq -r '.hookscript // ""' <<< "$before") || $arg == --replace-hook ]] || fail 'existing hook requires explicit replacement or integration'
             args=$(jq -r '.args // ""' <<< "$before")
             [[ $args != *-action* && $args != *-no-reboot* && $args != *idisp-qmp* ]] || fail 'conflicting QEMU action policy or event channel'
@@ -1260,8 +1260,6 @@ admin_main() (
             args="${args:+$args }$channel -action reboot=shutdown"
             hook_id="$STORAGE:snippets/pve-idisp-guard-$VMID.sh"
             install_hook "$hook_id"
-            gpu=$(jq -er '.hostpci0 | split(",") | map(select(startswith("driver=")|not)) | .+["driver=keep"] | join(",")' <<< "$before")
-            hda=$(jq -er '.hostpci1 | split(",") | map(select(startswith("driver=")|not)) | .+["driver=keep"] | join(",")' <<< "$before")
             digest=$(jq -er .digest <<< "$before")
             qm set "$VMID" --digest "$digest" --hostpci0 "$gpu" --hostpci1 "$hda" --args "$args" --hookscript "$hook_id"
             after=$(api_config)

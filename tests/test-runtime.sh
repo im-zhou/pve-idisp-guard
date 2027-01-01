@@ -3,6 +3,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 dir=$(mktemp -d "$PWD/build"/idisp-runtime-test.XXXXXXXX)
+trap 'rm -rf -- "$dir"' EXIT
 for base in 0x00002000 0x00022000 0x001c0000 0x001d0000 0x001c8000; do printf '\tMMIO base:  %s\nIdle? yes\n' "$base"; done > "$dir/engines"
 run_engines() {
     IDISP_TEST_REPORT=$1 bash -c '
@@ -49,7 +50,7 @@ run_reboot_check() {
     bash -ec '
         source runtime/idisp-functions.sh
         STATE_DIR=$1 VM_CONFIG=$1/current BOOT_STATE=$1/boot
-        DRIVER=test MODULE=idisp_test_fixture GPU_BDF=gpu HDA_BDF=hda
+        DRIVER=test MODULE=${TEST_MODULE:-idisp_test_fixture} GPU_BDF=gpu HDA_BDF=hda
         require_root() { :; }; load_config() { :; }; kernel_resolve() { :; }
         DRIVER_DIR=$STATE_DIR IDISP_HOME=$STATE_DIR
         stat() { if [[ $1 == -c && $2 == %u ]]; then echo 0; else command stat "$@"; fi; }
@@ -88,9 +89,17 @@ done
 unlink "$dir/reboot"
 run_reboot_check guard
 run_reboot_check live
-echo "Runtime regression checks passed; evidence: $dir"
+echo "Runtime regression checks passed"
 
 unlink "$dir/boot/owner"
+# Model a loaded module even when no VM has a claim. The mock cat above
+# supplies the parameters. No fault may be cleared by the next pre-start.
+for fault in Y unknown; do
+    rc=0
+    TEST_MODULE=. TEST_FAULT=$fault run_reboot_check guard > "$dir/fault.log" 2>&1 || rc=$?
+    [[ $rc == 1 ]]
+    grep -q 'private driver fault latch set' "$dir/fault.log"
+done
 touch "$dir/boot/update-incomplete"
 if run_reboot_check guard > "$dir/blocked" 2>&1; then exit 1; fi
 grep -q 'update incomplete' "$dir/blocked"

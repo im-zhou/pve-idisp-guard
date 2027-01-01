@@ -19,31 +19,12 @@ static void stop_handler(int signal_number) { (void)signal_number; stopping = 1;
  * operator stop may also cancel the request with this status. */
 enum { RUNTIME_CANCELLED = 75 };
 
-/* QMP names and reasons are short identifiers. Never pass arbitrary strings,
- * control characters or serialized objects through to the journal. */
-static const char *qmp_token(json_object *obj, const char *key)
+static void log_qmp_event(const struct settings *s, json_object *frame, struct qmp_event event)
 {
-    json_object *value;
-    if (!json_object_object_get_ex(obj, key, &value) || !json_object_is_type(value, json_type_string))
-        return NULL;
-    const char *text = json_object_get_string(value);
-    size_t len = json_object_get_string_len(value);
-    if (!len || len > 64 || strspn(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != len)
-        return NULL;
-    return text;
-}
-
-static void log_qmp_event(const struct settings *s, json_object *event)
-{
-    json_object *data, *guest;
-    const char *name = qmp_token(event, "event"), *reason = NULL, *source = "";
-    if (json_object_object_get_ex(event, "data", &data) && json_object_is_type(data, json_type_object)) {
-        reason = qmp_token(data, "reason");
-        if (json_object_object_get_ex(data, "guest", &guest) && json_object_is_type(guest, json_type_boolean))
-            source = json_object_get_boolean(guest) ? " guest=true" : " guest=false";
-    }
-    event_log(s, "qmp-event", json_object_to_json_string_ext(event, JSON_C_TO_STRING_PLAIN),
-              "QMP %s%s%s%s", name ? name : "unknown", reason ? " reason=" : "", reason ? reason : "", source);
+    const char *source = event.source == GUEST ? " guest=true" : event.source == HOST ? " guest=false" : "";
+    event_log(s, "qmp-event", json_object_to_json_string_ext(frame, JSON_C_TO_STRING_PLAIN),
+              "QMP %s%s%s%s", event.name ? event.name : "unknown", event.reason ? " reason=" : "",
+              event.reason ? event.reason : "", source);
 }
 
 static void expire_attempts(const struct settings *s, const char *log)
@@ -72,10 +53,10 @@ static int latch(const struct settings *s, struct policy *p, const char *path, c
 
 static int status_running(struct qmp *q)
 {
-    json_object *reply = NULL, *status;
+    json_object *reply = NULL;
     if (qmp_command(q, "query-status", NULL, &reply)) return -1;
-    bool ok = json_object_object_get_ex(reply, "status", &status) &&
-              !strcmp(json_object_get_string(status), "running");
+    const char *status = qmp_token(reply, "status");
+    bool ok = status && !strcmp(status, "running");
     json_object_put(reply);
     return ok ? 0 : -1;
 }
@@ -267,7 +248,7 @@ int main(int argc, char **argv)
             if (save_phase(&s, &p, state_path, "watch")) break;
             event_log(&s, "armed", s.socket, "Monitoring QEMU (pid=%ld, reboot=shutdown)", (long)watched.pid);
         }
-        json_object *event = NULL, *kind;
+        json_object *event = NULL;
         int rc = qmp_next(&q, &event, 1);
         if (rc < 0) {
             qmp_close(&q); ignored = watched; watched.pid = 0;
@@ -277,8 +258,9 @@ int main(int argc, char **argv)
             continue;
         }
         if (rc == 1) {
-            log_qmp_event(&s, event);
-            if (reset_intent(event)) {
+            struct qmp_event parsed = parse_event(event);
+            log_qmp_event(&s, event, parsed);
+            if (reset_intent(parsed)) {
                 struct identity old = watched;
                 qmp_close(&q); watched.pid = 0; ignored = old;
                 int recovered = recover(&s, &p, state_path, old, token, event);
@@ -287,8 +269,7 @@ int main(int argc, char **argv)
                 if (recovered < 0) break;
                 continue;
             }
-            if (json_object_object_get_ex(event, "event", &kind) && json_object_is_type(kind, json_type_string) &&
-                !strcmp(json_object_get_string(kind), "SHUTDOWN")) {
+            if (parsed.name && !strcmp(parsed.name, "SHUTDOWN")) {
                 ignored = watched; watched.pid = 0; qmp_close(&q);
                 event_log(&s, "stopped", "ordinary-shutdown-no-restart", "Shutdown without a reset request, skipping restart");
                 if (save_phase(&s, &p, state_path, "idle")) { json_object_put(event); break; }

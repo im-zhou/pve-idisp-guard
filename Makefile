@@ -16,16 +16,15 @@ all: userspace
 userspace: build/idisp-daemon build/idisp-ctl
 DAEMONS = build/idisp-daemon build/idisp-daemon-test
 CONTROLS = build/idisp-ctl build/idisp-ctl-test
-PROGRAMS = $(DAEMONS) $(CONTROLS) build/test-policy build/test-tasks
+PROGRAMS = $(DAEMONS) $(CONTROLS) build/test-policy
 $(DAEMONS) $(CONTROLS): VERSION $(USER)/qmp.c
 $(DAEMONS) $(CONTROLS): override CPPFLAGS += -DIDISP_VERSION='"$(file <VERSION)"'
 $(DAEMONS): $(USER)/daemon.c $(USER)/policy.c
 $(CONTROLS): $(USER)/ctl.c
-build/idisp-ctl-test: tests/dispatch-fixture.sh
-build/idisp-ctl-test: override CPPFLAGS += -DIDISP_FUNCTIONS_PATH='"$(CURDIR)/tests/dispatch-fixture.sh"'
-build/idisp-ctl-test build/idisp-daemon-test build/test-tasks: override CPPFLAGS += -DIDISP_TESTING
+build/idisp-ctl-test: tests/test-cli.sh
+build/idisp-ctl-test: override CPPFLAGS += -DIDISP_FUNCTIONS_PATH='"$(CURDIR)/tests/test-cli.sh"'
+build/idisp-ctl-test build/idisp-daemon-test build/test-policy: override CPPFLAGS += -DIDISP_TESTING
 build/test-policy: tests/test-policy.c $(USER)/policy.c
-build/test-tasks: tests/test-tasks.c
 build/test-display: tests/test-display.c src/driver/pair_display.c src/driver/pair_display.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $< $(LDFLAGS) -o $@
 build/qmp-fixture: tests/qmp-fixture.c
@@ -35,20 +34,16 @@ export TMPDIR := $(CURDIR)/build
 $(PROGRAMS): $(USER)/common.c $(USER)/guard.h
 $(PROGRAMS) build/qmp-fixture: | build
 	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) -I$(USER) -ffunction-sections $(filter %.c,$^) $(LDFLAGS) -Wl,--gc-sections $(JSON_C_LIBS) -o $@
-check: userspace build/test-display build/test-policy build/test-tasks build/idisp-ctl-test
+check: userspace build/test-display build/test-policy build/idisp-ctl-test
 	./build/test-display
 	./build/test-policy
-	./build/test-tasks
-	bash tests/test-shell.sh
+	@for script in runtime/*.sh scripts/*.sh tests/*.sh packaging/*.bash packaging/dkms.conf.in; do bash -n "$$script" || exit 1; done
+	@test -z "$$(find . -path './.git' -prune -o -path './build' -prune -o -name '*.py' -print -quit)" || { echo 'Unexpected Python source' >&2; exit 1; }
 	bash tests/test-runtime.sh
 	bash tests/test-vm-config.sh
-	bash tests/test-control.sh
 	bash tests/test-cli.sh
-	bash tests/test-history.sh
-	bash tests/test-temporary.sh
-	bash tests/test-diagnostics.sh
+	bash tests/test-state.sh
 	bash tests/test-dkms.sh
-	bash tests/test-dkms-source.sh
 check-integration: build/idisp-daemon-test build/qmp-fixture
 	bash tests/test-integration.sh
 install: userspace install-control
