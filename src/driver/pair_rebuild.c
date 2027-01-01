@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Fixed ADL-P audio reconstruction, after verified native teardown/quiesce.
- * The private driver owns both devices in D0 with DMA stopped. Query the
- * codecs, then keep the live link or return it to quiet reset hold on close.
+ * The private driver owns both devices in D0 with DMA stopped. Verify the
+ * display codec, then keep the link live or return it to reset hold on close.
  */
 #define pr_fmt(fmt) "pve_vfio_pair_rebuild: " fmt
 #include <linux/module.h>
@@ -27,18 +27,17 @@
 #define CHILDREN (REQ(8)|STATE(8)|REQ(7)|STATE(7)|REQ(6)|STATE(6))
 
 static unsigned int confirm, seed_pin, seed_freq;
-static unsigned int phase, vendor0=~0U, vendor2=~0U;
+static unsigned int phase, vendor2=~0U;
 static unsigned int pw_before, pin_before, freq_before, wa_before, fuse_before;
 static unsigned int query_pw, query_pin, query_gctl, query_lctl0, query_lctl1;
-static unsigned int wake_status, query_irs0, query_irs2, link_before_reset;
+static unsigned int wake_status, query_irs2, link_before_reset;
 static unsigned int query_lsdiid0, query_lsdiid1, query_em1;
-static int last_result=-ENODEV, cleanup_result=-999, query0_result=-999, query2_result=-999;
+static int last_result=-ENODEV, cleanup_result=-999, query2_result=-999;
 static bool queried_while_unbound, quiet_return, touched;
 module_param_named(rebuild_confirm,confirm,uint,0444);
 module_param_named(rebuild_seed_pin,seed_pin,uint,0444);
 module_param_named(rebuild_seed_freq,seed_freq,uint,0444);
 module_param_named(rebuild_phase,phase,uint,0444);
-module_param_named(rebuild_vendor0,vendor0,uint,0444);
 module_param_named(rebuild_vendor2,vendor2,uint,0444);
 module_param_named(rebuild_pw_before,pw_before,uint,0444);
 module_param_named(rebuild_pin_before,pin_before,uint,0444);
@@ -51,7 +50,6 @@ module_param_named(rebuild_query_gctl,query_gctl,uint,0444);
 module_param_named(rebuild_query_lctl0,query_lctl0,uint,0444);
 module_param_named(rebuild_query_lctl1,query_lctl1,uint,0444);
 module_param_named(rebuild_wake_status,wake_status,uint,0444);
-module_param_named(rebuild_query_irs0,query_irs0,uint,0444);
 module_param_named(rebuild_query_irs2,query_irs2,uint,0444);
 module_param_named(rebuild_link_before_reset,link_before_reset,uint,0444);
 module_param_named(rebuild_query_lsdiid0,query_lsdiid0,uint,0444);
@@ -59,7 +57,6 @@ module_param_named(rebuild_query_lsdiid1,query_lsdiid1,uint,0444);
 module_param_named(rebuild_query_em1,query_em1,uint,0444);
 module_param_named(rebuild_last_result,last_result,int,0444);
 module_param_named(rebuild_cleanup_result,cleanup_result,int,0444);
-module_param_named(rebuild_query0_result,query0_result,int,0444);
 module_param_named(rebuild_query2_result,query2_result,int,0444);
 module_param_named(rebuild_queried_without_native_drivers,queried_while_unbound,bool,0444);
 module_param_named(rebuild_quiet_return,quiet_return,bool,0444);
@@ -121,21 +118,22 @@ static int link_up(void __iomem *h, unsigned int offset)
     writel(value|SPA,h+offset);
     return readl_poll_timeout(h+offset,value,(value&(SPA|CPA))==(SPA|CPA),50,20000);
 }
-static int immediate(void __iomem *h, unsigned int addr, u32 *response, u32 *irs)
+static int query_display_codec(void __iomem *h)
 {
     u16 value;
     int ret;
     ret=readw_poll_timeout(h+0x68,value,!(value&1),1,2000);
-    if(ret) { *irs=value;return ret; }
+    if(ret) { query_irs2=value;return ret; }
     writew(2,h+0x68); /* W1C immediate-response-valid. */
-    writel((addr<<28)|0x000f0000,h+0x60);
-    writew(1,h+0x68); /* Start this single GET_PARAMETER(VENDOR_ID). */
+    writel((2U<<28)|0x000f0000,h+0x60); /* Codec 2, GET_PARAMETER(VENDOR_ID). */
+    writew(1,h+0x68);
     ret=readw_poll_timeout(h+0x68,value,(value&3)==2,1,2000);
-    *irs=value;
+    query_irs2=value;
     if(ret) return ret;
-    *response=readl(h+0x64);
+    vendor2=readl(h+0x64);
     writew(2,h+0x68);
-    return (*response==~0U || !*response) ? -EIO : 0;
+    if(vendor2==~0U || !vendor2)return -EIO;
+    return vendor2==0x8086281c ? 0 : -ENODEV;
 }
 
 static int quiet(void __iomem *g, void __iomem *h)
@@ -279,14 +277,10 @@ static int execute(bool keep_live, bool active_a_quiet)
     query_pw=readl(g+PW);query_pin=readl(g+PIN);query_gctl=readl(h+8);
     query_lctl0=readl(h+0xc44);query_lctl1=readl(h+0xc84);
     queried_while_unbound=gpu->dev.driver && !strcmp(gpu->dev.driver->name,"pve-idisp-live") && hda->dev.driver && !strcmp(hda->dev.driver->name,"pve-idisp-live");
-    query0_result=immediate(h,0,&vendor0,&query_irs0);
-    if(!query0_result && vendor0==0x14f11f87)
-        query2_result=immediate(h,2,&vendor2,&query_irs2);
-    else query2_result=-EIO;
-    pr_debug("VFIO-OWNED LIVE QUERY vendor0=%08x rc0=%d IRS0=%04x vendor2=%08x rc2=%d IRS2=%04x\n",
-            vendor0,query0_result,query_irs0,vendor2,query2_result,query_irs2);
-    ret=query0_result?:query2_result;
-    if(!ret && (!queried_while_unbound || vendor0!=0x14f11f87 || vendor2!=0x8086281c)) ret=-ENODEV;
+    if(!queried_while_unbound){ret=-ENODEV;goto cleanup;}
+    query2_result=query_display_codec(h);
+    ret=query2_result;
+    pr_debug("display codec query vendor2=%08x rc=%d IRS2=%04x\n",vendor2,ret,query_irs2);
 cleanup:
     if(ret)failed_phase=phase;
     if(!ret && keep_live) {
@@ -301,8 +295,8 @@ cleanup:
     }
 out:
     if (failed_phase == 6)
-        pr_err("codec query failed phase=6 rc=%d vendor0=%08x rc0=%d vendor2=%08x rc2=%d cleanup=%d\n",
-               ret, vendor0, query0_result, vendor2, query2_result, cleanup_result);
+        pr_err("display codec query failed phase=6 rc=%d vendor2=%08x IRS2=%04x cleanup=%d\n",
+               ret, vendor2, query_irs2, cleanup_result);
     else if (ret && touched)
         pr_err("codec rebuild failed phase=%u rc=%d cleanup=%d\n",
                failed_phase ?: phase, ret, cleanup_result);
@@ -327,7 +321,7 @@ int pair_codec_rebuild(u32 pin, u32 freq, bool keep_live, bool active_a_quiet)
     int ret;
     /* The enclosing VFIO operation mutex serializes these snapshots. */
     calls++;confirm=0x51c846a6;seed_pin=pin;seed_freq=freq;
-    vendor0=vendor2=~0U;query0_result=query2_result=-999;
+    vendor2=~0U;query_irs2=0;query2_result=-999;
     queried_while_unbound=false;quiet_return=false;live_return=false;
     cleanup_result=-999;touched=false;phase=0;
     ret=execute(keep_live,active_a_quiet);last_result=ret;

@@ -16,42 +16,37 @@ struct verb { uint32_t verb, response; };
 #define HDA_VERSION _IOR('H', 0x10, int)
 #define HDA_VERB _IOWR('H', 0x11, struct verb)
 
-static int codec(const char *bdf, const char *expected0, const char *expected2)
+static int codec(const char *bdf)
 {
-    char pattern[256];
-    glob_t cards = {0};
-    json_object *array = json_object_new_array();
-    bool found0 = false, found2 = false;
-    uint32_t wanted0 = (uint32_t)strtoul(expected0, NULL, 0), wanted2 = (uint32_t)strtoul(expected2, NULL, 0);
-    if (strcmp(bdf, "0000:00:1f.3")) { json_object_put(array); return 2; }
-    snprintf(pattern, sizeof(pattern), "/sys/bus/pci/devices/%s/sound/card*", bdf);
-    int rc = glob(pattern, 0, NULL, &cards);
-    if (rc) { globfree(&cards); json_object_put(array); puts("[]"); return 1; }
-    for (size_t i = 0; i < cards.gl_pathc; i++) {
-        char *card = strrchr(cards.gl_pathv[i], '/') + 5;
-        glob_t nodes = {0};
-        snprintf(pattern, sizeof(pattern), "/dev/snd/hwC%sD*", card);
-        if (glob(pattern, 0, NULL, &nodes)) { globfree(&nodes); continue; }
-        for (size_t j = 0; j < nodes.gl_pathc; j++) {
-            json_object *entry = json_object_new_object();
-            struct verb v = {.verb = 0xf0000};
-            int version = 0, fd = open(nodes.gl_pathv[j], O_RDWR | O_NONBLOCK | O_CLOEXEC);
-            json_object_object_add(entry, "device", json_object_new_string(nodes.gl_pathv[j]));
-            if (fd >= 0 && !ioctl(fd, HDA_VERSION, &version) && !ioctl(fd, HDA_VERB, &v)) {
-                char vendor[20]; snprintf(vendor, sizeof(vendor), "0x%08x", v.response);
-                json_object_object_add(entry, "vendor_response", json_object_new_string(vendor));
-                if (v.response == wanted0) found0 = true;
-                if (v.response == wanted2) found2 = true;
-            } else json_object_object_add(entry, "error", json_object_new_string(strerror(errno)));
-            if (fd >= 0) close(fd);
-            json_object_array_add(array, entry);
-        }
+    if (strcmp(bdf, "0000:00:1f.3")) return 2;
+    char pattern[128];
+    snprintf(pattern, sizeof(pattern), "/sys/bus/pci/devices/%s/sound/card*/hwC*D2", bdf);
+    glob_t nodes = {0};
+    if (glob(pattern, 0, NULL, &nodes) || nodes.gl_pathc != 1) {
         globfree(&nodes);
+        puts("[]");
+        return 1;
     }
-    globfree(&cards);
+    char device[PATH_MAX];
+    snprintf(device, sizeof(device), "/dev/snd/%s", strrchr(nodes.gl_pathv[0], '/') + 1);
+    globfree(&nodes);
+
+    json_object *array = json_object_new_array();
+    json_object *entry = json_object_new_object();
+    json_object_object_add(entry, "device", json_object_new_string(device));
+    struct verb v = {.verb = 0xf0000};
+    int version, fd = open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    bool queried = fd >= 0 && !ioctl(fd, HDA_VERSION, &version) && !ioctl(fd, HDA_VERB, &v);
+    if (queried) {
+        char vendor[20];
+        snprintf(vendor, sizeof(vendor), "0x%08x", v.response);
+        json_object_object_add(entry, "vendor_response", json_object_new_string(vendor));
+    } else json_object_object_add(entry, "error", json_object_new_string(strerror(errno)));
+    if (fd >= 0) close(fd);
+    json_object_array_add(array, entry);
     puts(json_object_to_json_string_ext(array, JSON_C_TO_STRING_PRETTY));
     json_object_put(array);
-    return found0 && found2 ? 0 : 1;
+    return queried && v.response == 0x8086281c ? 0 : 1;
 }
 
 static int pci_command(const char *bdf, const char *mode)
@@ -153,7 +148,7 @@ static void show_help(FILE *out, const struct admin_action *action)
               "  idisp-ctl status /opt/pve-idisp-guard/config/102.conf\n"
               "  idisp-ctl dkms-install .\n"
               "  idisp-ctl driver-update --check\n"
-              "\nNative query: codec BDF VENDOR0 VENDOR2\n"
+              "\nNative query: codec BDF (HDMI codec at address 2)\n"
               "Internal interfaces: --config FILE ACTION [ARG] | hook FILE VMID PHASE\n", out);
 }
 
@@ -227,7 +222,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (geteuid()) { fprintf(stderr, "root required\n"); return 2; }
-    if (argc == 5 && !strcmp(argv[1], "codec")) return codec(argv[2], argv[3], argv[4]);
+    if (argc == 3 && !strcmp(argv[1], "codec")) return codec(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "pci-command")) return pci_command(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "action")) {
         struct settings s; struct identity id; struct qmp q;
@@ -235,6 +230,6 @@ int main(int argc, char **argv)
         int rc = (!strcmp(argv[3], "reset") || !strcmp(argv[3], "shutdown")) ? qmp_action(&q, argv[3]) : -1;
         qmp_close(&q); return rc ? 1 : 0;
     }
-    fprintf(stderr, "usage: idisp-ctl identity PIDFILE | proc PID | descendant PID START | stop-token VMID | codec BDF VENDOR0 VENDOR2 | pci-command BDF MODE | action CONFIG reset|shutdown\n");
+    fprintf(stderr, "usage: idisp-ctl identity PIDFILE | proc PID | descendant PID START | stop-token VMID | codec BDF | pci-command BDF MODE | action CONFIG reset|shutdown\n");
     return 2;
 }

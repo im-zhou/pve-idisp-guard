@@ -36,7 +36,7 @@ static char *render_path;
 static int last_result=-999;
 static unsigned int values[SNAPSHOTS*AR_COUNT],present[SNAPSHOTS*AR_COUNT];
 static unsigned int samples,frames_advanced,locks_acquired,locks_released;
-static unsigned int power_before,power_after,failed_offset,codec_mask;
+static unsigned int power_before,power_after,failed_offset;
 static unsigned long audio_power_during;
 static unsigned int snapshot_us;
 static bool render_opened,render_close_requested,codec_resumed,codec_pm_put,gpu_resumed,gpu_pm_put;
@@ -47,7 +47,7 @@ module_param_array_named(snapshot_values,values,uint,NULL,0444);module_param_arr
 module_param_named(snapshot_samples,samples,uint,0444);module_param_named(snapshot_frames_advanced,frames_advanced,uint,0444);
 module_param_named(snapshot_locks_acquired,locks_acquired,uint,0444);module_param_named(snapshot_locks_released,locks_released,uint,0444);
 module_param_named(snapshot_power_before,power_before,uint,0444);module_param_named(snapshot_power_after,power_after,uint,0444);
-module_param_named(snapshot_failed_offset,failed_offset,uint,0444);module_param_named(snapshot_codec_mask,codec_mask,uint,0444);
+module_param_named(snapshot_failed_offset,failed_offset,uint,0444);
 module_param_named(snapshot_audio_power_during,audio_power_during,ulong,0444);module_param_named(snapshot_snapshot_us,snapshot_us,uint,0444);
 module_param_named(snapshot_render_opened,render_opened,bool,0444);module_param_named(snapshot_render_close_requested,render_close_requested,bool,0444);
 module_param_named(snapshot_codec_resumed,codec_resumed,bool,0444);module_param_named(snapshot_codec_pm_put,codec_pm_put,bool,0444);
@@ -165,7 +165,6 @@ static int run(void)
 	/* Native PM owns all power programming. Our only MMIO operation is readl. */
 	ret=pm_runtime_resume_and_get(&g->dev);if(ret<0)goto out;gp=true;gpu_resumed=true;
 	ret=pm_runtime_resume_and_get(codecdev);if(ret<0)goto out;cp=true;codec_resumed=true;
-	codec_mask=READ_ONCE(codec->bus->codec_mask);
 	audio_power_during=READ_ONCE(codec->bus->display_power_status);
 	if(!mutex_trylock(&drm->mode_config.mutex)){ret=-EBUSY;goto out;}
 	config=true;mode_config_locked=true;

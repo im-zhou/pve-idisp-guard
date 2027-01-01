@@ -581,7 +581,7 @@ native_idle() {
     [[ $(printf '%s\n' "$text" | awk '/^Idle\?/ {print $2}') == $'yes\nyes\nyes\nyes\nyes' ]] || fail 'native GPU engines busy'
     printf '%s\n' "$text"
 }
-codec() { timeout 18 "$CTL" codec "$HDA_BDF" 0x14f11f87 0x8086281c; }
+codec() { timeout 18 "$CTL" codec "$HDA_BDF"; }
 codec_wait() {
     local response attempt
     for attempt in {1..12}; do

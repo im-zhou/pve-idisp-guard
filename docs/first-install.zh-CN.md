@@ -10,6 +10,8 @@ PVE 9（x86_64），参考内核 `7.0.14-32-pve`
 ## 准备
 
 - 按表配置直通，关闭虚拟机，确认设备由原生驱动接管
+- 安装控制工具后，用 `idisp-ctl codec 0000:00:1f.3` 确认 HDMI/DP 编解码器（地址 2）返回 `0x8086281c`。此命令只查询显示音频
+- 首次采样需要 Pipe A 活跃。复位时若仍有显示输出，驱动只支持 Pipe A / DDI A / DP-SST。`idisp-ctl check` 不检查显示路径
 - HDA 的 IOMMU 组应仅含 `00:1f.0`、`.3`、`.4`、`.5`，直通期间会解绑 SMBus 和 SPI
 - `local` 存储须启用 `snippets` 并支持符号链接
 - 整合已有 hook，核对 `activate` 将修改的 `hostpci0`、`hostpci1`、`args` 和 `hookscript`

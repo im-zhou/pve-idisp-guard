@@ -12,7 +12,7 @@ DKMS is required. Validate other hardware and kernels separately.
 
 ## Restarts and recovery
 
-- When QMP reports a Windows restart request or `qm reset`, the controller waits for QEMU to exit, the GPU to idle and audio codecs to respond before cold-starting the VM.
+- When QMP reports a Windows restart request or `qm reset`, the controller waits for QEMU to exit, the GPU to idle and the HDMI/DP codec (address 2) to return `0x8086281c` before cold-starting the VM.
 - A blue screen without a restart request, a normal shutdown or a QMP disconnect will not trigger an automatic start.
 - After `qm stop`, start the VM manually. PVE handles `qm reboot`.
 - By default, recovery allows three starts per 600 seconds, 5–120 seconds apart. Unlock manually if a health check fails or the limit is exceeded.

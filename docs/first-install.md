@@ -12,6 +12,8 @@ Proxmox VE 9 (x86_64), reference kernel `7.0.14-32-pve`
 ## Preparation
 
 - Configure PCI passthrough as shown above. Shut down the VM and confirm that the native drivers have reclaimed both devices.
+- Once the control tool is installed, run `idisp-ctl codec 0000:00:1f.3` and verify that the HDMI/DP codec at address 2 returns `0x8086281c`. This command queries only display audio.
+- The initial snapshot requires an active pipe A. If any output remains active at reset, the driver supports only pipe A / DDI A / DP-SST. `idisp-ctl check` does not verify display routing.
 - The HDA IOMMU group should contain only `00:1f.0`, `00:1f.3`, `00:1f.4` and `00:1f.5`. The project unbinds the SMBus and SPI drivers during passthrough.
 - Enable `snippets` on `local` storage and verify that it supports symlinks.
 - Integrate any existing hook and review the settings that `activate` will change (`hostpci0`, `hostpci1`, `args` and `hookscript`).

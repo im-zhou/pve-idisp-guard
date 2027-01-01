@@ -100,7 +100,7 @@ static int guard_end(struct vfio_pci_core_device *g,enum vfio_pci_reset_reason r
 			pr_err("GPU %s reset/restore failed reset=%d rc=%d faulted=1\n",
 			       reset_name(reason), result, ret);
 	} else if (!exercise_running && !faulted) {
-		/* A successful end includes the codec queries and final link state. */
+		/* A successful end includes the display codec query and final link state. */
 		if (reason == VFIO_PCI_RESET_IOCTL) {
 			pr_info("GPU ioctl reset OK\n");
 			pr_info("codec rebuild OK, live=1\n");

@@ -22,15 +22,25 @@ sed '0,/Idle? yes/s//Idle? no/' "$dir/engines" > "$dir/busy-engine"
 if run_engines "$dir/busy-engine" > "$dir/busy-engine.log" 2>&1; then echo 'busy engine accepted' >&2; exit 1; fi
 IDISP_TEST_COUNTER=$dir/counter bash -c '
     source runtime/idisp-functions.sh
-    codec() {
+    HDA_BDF=0000:00:1f.3
+    timeout() {
+        [[ $# == 4 && $1 == 18 && $2 == "$CTL" && $3 == codec && $4 == "$HDA_BDF" ]] || exit 90
         if [[ ! -f $IDISP_TEST_COUNTER ]]; then echo 1 > "$IDISP_TEST_COUNTER"; echo "[]"; return 1; fi
-        echo 2 > "$IDISP_TEST_COUNTER"; echo "[{\"vendor_response\":\"0x14f11f87\"},{\"vendor_response\":\"0x8086281c\"}]"
+        echo 2 > "$IDISP_TEST_COUNTER"; echo "[{\"device\":\"/dev/snd/hwC0D2\",\"vendor_response\":\"0x8086281c\"}]"
     }
     sleep() { :; }
     codec_wait
 ' > "$dir/deferred-codec.json"
 [[ $(cat "$dir/counter") == 2 ]]
-jq -e 'length==2' "$dir/deferred-codec.json" > /dev/null
+jq -e 'length == 1 and .[0].vendor_response == "0x8086281c"' "$dir/deferred-codec.json" > /dev/null
+(
+    source runtime/idisp-functions.sh
+    HDA_BDF=0000:00:1f.3
+    timeout() { echo '[]'; return 1; }
+    sleep() { :; }
+    if codec_wait > "$dir/missing.json" 2> "$dir/missing.log"; then exit 1; fi
+    jq -e '. == []' "$dir/missing.json" > /dev/null
+)
 # Exercise the real shell dispatch with a temporary marker and fake hardware.
 # Use a child shell so errexit still applies inside guard/live.
 touch "$dir/current" "$dir/expected-vm.conf" "$dir/reboot"
