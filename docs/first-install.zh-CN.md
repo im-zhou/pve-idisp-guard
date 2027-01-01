@@ -1,6 +1,8 @@
 # 首次安装
 
-PVE 9（x86_64），参考内核 `7.0.14-32-pve`
+[English](first-install.md) · [返回 README](../README.zh-CN.md) · [WinRE DMAR](#winre-dmar)
+
+PVE 9（x86_64），参考内核 `7.0.14-32-pve`。将 `200` 换成实际 VMID。
 
 | 设备 | PCI 地址 | 硬件 ID |
 | --- | --- | --- |
@@ -9,44 +11,35 @@ PVE 9（x86_64），参考内核 `7.0.14-32-pve`
 
 ## 准备
 
-- 按表配置直通，关闭虚拟机，确认设备由原生驱动接管
-- 安装控制工具后，用 `idisp-ctl codec 0000:00:1f.3` 确认 HDMI/DP 编解码器（地址 2）返回 `0x8086281c`。此命令只查询显示音频
-- 首次采样需要 Pipe A 活跃。复位时若仍有显示输出，驱动只支持 Pipe A / DDI A / DP-SST。`idisp-ctl check` 不检查显示路径
-- HDA 的 IOMMU 组应仅含 `00:1f.0`、`.3`、`.4`、`.5`，直通期间会解绑 SMBus 和 SPI
-- `local` 存储须启用 `snippets` 并支持符号链接
-- 整合已有 hook，核对 `activate` 将修改的 `hostpci0`、`hostpci1`、`args` 和 `hookscript`
+- 关闭 VM，用 `qm config 200 --current 1` 按表核对直通配置，确认设备已归还宿主机原生驱动。
+- HDA 的 IOMMU 组应仅含 `00:1f.0`、`.3`、`.4`、`.5`。直通期间会解绑 SMBus 和 SPI 驱动。
+- `local` 存储须启用 `snippets` 并支持符号链接。已有 hook 需先整合。`activate` 会修改 `hostpci0`、`hostpci1`、`args` 和 `hookscript`。
 
-安装前查看 VM 当前配置，把 `200` 换成实际 VMID
+### 显示限制
 
-```bash
-qm config 200 --current 1
-```
+首次采样至少点亮一台显示器。支持 DDI A/B、TC1–TC4 上的独立 HDMI 和 DP-SST 输出。每次复位重新检测 Pipe A–D 的活动路径，换接口无需改配置。`idisp-ctl check` 不检查显示路径。
+
+仅 Pipe A / DDI A 单路 DP-SST 可保留画面，其他活动输出需在 VM 退出时先关屏。MST、重复端口、路由切换、活动的内屏电源时序、HDCP、VRR、PSR、DSC、FEC、端口同步和拼接管线都可能阻止复位。`snapshot_blank_check` 仅反映宿主机采样时的状态。
+
+出现 `display shutdown verified` 后，还需确认 `GPU close reset OK` 和 `faulted=0`。若失败，查看 `journalctl -k -b` 中的管线和寄存器值，保持设备隔离。
 
 ## 安装
 
-以 root 身份在宿主机的项目源码根目录执行，将命令和文件路径中的 `200` 换成实际 VMID
-
-安装编译依赖和当前内核的头文件
+在宿主机源码根目录以 root 执行，遇错停止。当前内核已安装同版本模块时跳过 `dkms-install`。
 
 ```bash
 apt install --no-install-recommends "proxmox-headers-$(uname -r)" build-essential gcc-14 libjson-c-dev libelf-dev libssl-dev pahole jq dkms kmod psmisc zstd xz-utils gzip
-```
-
-### 安装宿主机驱动
-
-以下命令逐条执行，遇到错误先停止。末尾的 `.` 表示当前源码目录。若宿主机已登记该版本，跳过 `dkms-install`，确认当前内核的状态为 `installed`
-
-```bash
 make install CC=gcc-14
 idisp-ctl dkms-install .
 idisp-ctl dkms-status
+idisp-ctl codec 0000:00:1f.3
 ```
 
-程序、配置、驱动源码副本和运行状态统一存放在 `/opt/pve-idisp-guard/`。命令、Bash 补全、systemd 服务和 DKMS 源码入口使用软链接。DKMS 管理系统的构建目录和内核模块
+确认当前内核显示 `installed`，HDA 地址 2 的显示音频编解码器返回 `0x8086281c`。
 
 ### 接入虚拟机
 
-每台 VM 单独创建配置，若配置已存在则停止，避免覆盖
+每台 VM 单独配置，同一对设备一次只能交给一台 VM。如需[规避 WinRE 下的 DMAR 错误](#winre-dmar)，在 `activate` 前设置。
 
 ```bash
 (
@@ -58,8 +51,6 @@ idisp-ctl dkms-status
 )
 ```
 
-逐条检查、准备并启用服务。首次准备会为本次宿主机启动缓存驱动并采集硬件参数。同一对设备一次只能由一台 VM 使用
-
 ```bash
 idisp-ctl check 200
 idisp-ctl prepare 200
@@ -69,9 +60,28 @@ idisp-ctl enable 200
 
 ## 验证
 
-1. 确认 DKMS 显示 `installed`
-2. 启动虚拟机，运行 `idisp-ctl status 200`，确认 `phase` 为 `watch`、`locked` 为 `false`
-3. 重启 Windows，确认仅启动一次且音频正常
-4. 正常关机后应保持停机
+启动 VM，运行 `idisp-ctl status 200`，确认 `phase=watch`、`locked=false`。重启 Windows，确认 VM 只自动启动一次且音频正常。正常关机后应保持停机。
 
-[运维](../README.zh-CN.md#运维) · [卸载与清理](uninstall.zh-CN.md)
+## WinRE DMAR
+
+连续执行 `qm reset` 和蓝屏测试后，Windows 进入自动修复。直接启动 WinRE 也能复现核显 `00:02.0` 的短时 `DMA Read NO_PASID` 错误（原因码 `0x06`）。
+
+WinRE 初始化 Hyper-V SynIC 事件页时，QEMU 拆分了内存区域。VFIO 撤销并重建映射，核显预留显存约有 17 毫秒无法访问，IOMMU 拦截了显示取数请求。实测新增 26 次 DMAR 中断后计数停止增长，GPU 复位成功。若错误持续出现或 `faulted=1`，先排查复位日志。
+
+### 可选规避方法
+
+1. 首次执行 `activate` 前关闭 VM，运行 `qm showcmd 200 --pretty`，完整复制最后一个 `-cpu` 参数。
+2. 仅将 `hv_synic` 和 `hv_stimer` 改为 `hv_synic=off` 和 `hv_stimer=off`，保留其他 CPU 选项。
+3. 打开 `/etc/pve/qemu-server/200.conf`，将修改后的整段 `-cpu` 追加到 `args:` 行。没有该行则新建，已有自定义 `-cpu` 则原位修改。
+
+测试机的 QEMU 11.0.3 配置示例
+
+```text
+-cpu host,-cet-ibt,-cet-ss,hv_evmcs,hv_ipi,hv_relaxed,hv_reset,hv_runtime,hv_spinlocks=0x1fff,hv_stimer=off,hv_synic=off,hv_time,hv_vapic,hv_vpindex,+kvm_pv_eoi,+kvm_pv_unhalt
+```
+
+激活前和 PVE 升级后，核对 `qm showcmd` 中最后一个 `-cpu`。已接入的 VM 会校验 `args`，`disable` 和 `re-enroll` 都不能解除这项限制。
+
+关闭两项后，实测 WinRE 新增 **0** 次 DMAR 中断。可对比启动前后的 `grep -i dmar /proc/interrupts`，并查看 `journalctl -k -b`。[Hyper-V 合成计时器](https://www.qemu.org/docs/master/system/i386/hyperv.html)依赖 SynIC，关闭后部分 Windows 版本的空闲 CPU 占用可能上升。
+
+[运维](../README.zh-CN.md#运维) · [卸载](uninstall.zh-CN.md)

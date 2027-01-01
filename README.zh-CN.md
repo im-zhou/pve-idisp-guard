@@ -1,96 +1,70 @@
 # pve-idisp-guard
 
-本项目通过协调直通的 Intel 核显与 HDA 复位，解决 Proxmox VE 上 Windows 虚拟机异常重启后显示器无声的问题
+[English](README.md) · [安装](docs/first-install.zh-CN.md) · [卸载](docs/uninstall.zh-CN.md) · [配置模板](examples/adlp.conf) · [WinRE 规避方法](docs/first-install.zh-CN.md#winre-dmar)
 
-典型场景包括 Windows 蓝屏后自动重启、直接重置虚拟机（`qm reset`）和强制停止（`qm stop`）后重新开机
+协调直通的 Intel 核显和 HDA 控制器复位，解决 PVE 上 Windows 虚拟机异常重启后 HDMI/DP 无声的问题。
 
-[English](README.md) · [安装](docs/first-install.zh-CN.md) · [卸载与清理](docs/uninstall.zh-CN.md) · [配置模板](examples/adlp.conf) · [测试范围](#测试范围)
+适用于 Alder Lake-P `8086:46a6` + `8086:51c8`，使用 DKMS。支持独立 HDMI 和 DP-SST 输出。仅 Pipe A / DDI A 单路 DP-SST 可在复位时保留画面，其他受支持的路径在 VM 退出时可能短暂黑屏。[显示限制](docs/first-install.zh-CN.md#显示限制)
 
-**适用范围**　Alder Lake-P 核显 `8086:46a6`、HDA `8086:51c8`，pipe A / DDI A / DP-SST
+## 测试范围
 
-仅支持 DKMS，其他硬件和内核需单独验证
+0.7.7 实测环境为 Windows 11、`7.0.14-25-pve`、`pve-qemu-kvm 11.0.3-4`。双屏使用 Type-C DP-SST（TC3）和 HDMI 欺骗器（DDI A）。
+
+| 双屏测试 | 结果 |
+| --- | --- |
+| 正常关机 | 两路显示和音频均归还宿主机 |
+| 双屏亮屏 `qm stop` | 两条管线均已关闭（`pipes=0x3`），GPU 复位成功，`faulted=0` |
+| `qm reset`、单独蓝屏（`0xD1`） | 两次均自动重启，Windows 重新识别双屏，两个音频端点各播完 48,000 帧静音 PCM |
+| Windows 恢复环境（WinRE） | 默认新增 26 次 DMAR 中断，关闭 `hv-synic` 和 `hv-stimer` 后新增 0 次 |
+
+前三项均无新增 DMAR 错误。音频测试只检查 PCM 播放进度，未验证实际出声。[WinRE 原因及规避方法](docs/first-install.zh-CN.md#winre-dmar)
+
+Linux 下运行 `make check` 测试显示寄存器回放、复位、恢复策略、命令行、hook 和 DKMS。以 root 运行 `make check-integration` 模拟 QMP 和 PVE 操作。
 
 ## 重启与恢复
 
-- 控制器通过 QMP 识别 Windows 重启请求和 `qm reset`，待 QEMU 退出、GPU 空闲且地址 2 的 HDMI/DP 编解码器返回 `0x8086281c` 后冷启动虚拟机
-- 蓝屏后未发出重启请求、正常关机或 QMP 断开，均不会触发自动启动
-- `qm stop` 后需手动开机，`qm reboot` 由 PVE 处理
-- 默认 600 秒内最多自动启动 3 次，间隔 5–120 秒，超限或健康检查失败后需手动解锁
+- 收到 Windows 重启请求或 `qm reset` 后，守护进程等待 QEMU 退出、GPU 空闲、HDMI/DP 编解码器（地址 2）返回 `0x8086281c`，再冷启动 VM。
+- 正常关机、QMP 断开、蓝屏后未请求重启均不触发自动启动。`qm stop` 后需手动开机，`qm reboot` 由 PVE 处理。
+- 默认 600 秒内最多自动启动 3 次，间隔 5–120 秒。超限或健康检查失败后锁定恢复。
+
+复位失败、设备仍被占用或驱动状态无法确认时，hook 保持设备隔离并阻止再次启动，宿主机可能持续黑屏。先查 `journalctl -k -b` 和 `hook-post-stop` 日志，勿删除占用标记或强制换绑。
 
 ## 运维
 
-### 帮助
+### 宿主机驱动
 
-```sh
-idisp-ctl help
-```
-
-直接运行 `idisp-ctl` 也会列出命令，使用 `idisp-ctl help unlock` 查看单个命令的用法
-
-### 管理宿主机驱动
-
-在项目源码根目录执行。每个版本在一台宿主机上只需安装一次。使用同一对 GPU 和 HDA 的所有 VM 共用驱动和启动缓存
+在源码根目录执行。同一版本在每台宿主机上只需安装一次，所有使用这对设备的 VM 共享驱动缓存。
 
 ```sh
 idisp-ctl dkms-install .
 idisp-ctl dkms-status
 ```
 
-`dkms-install` 读取源码目录的 `VERSION`，为当前内核编译并安装模块。`dkms-status` 列出 DKMS 登记、当前内核已安装的模块、本次启动选用的驱动和实际加载的版本
-
-宿主机每次启动后，首次执行 `prepare` 或首次启动已接入的 VM 时会缓存驱动。之后安装新版本会保留这份缓存，默认在宿主机下次启动后使用新版本
-
-如需立即切换，先关闭使用这对设备的所有 VM，等待设备归还原生驱动，确认各恢复控制器处于 `idle` 且未锁定
+宿主机启动后，首次执行 `prepare` 或启动已接入的 VM 时会缓存驱动。若要在重启宿主机前切换版本，先关闭使用这对设备的所有 VM，确认设备已归还原生驱动，各恢复控制器均为 `idle` 且未锁定。
 
 ```sh
 idisp-ctl driver-update --check && idisp-ctl driver-update
 ```
 
-`--check` 只做预检。正式切换时会重新检查设备归属、模块引用和恢复状态。驱动已加载且空闲时会重新加载并验证，未加载时只更新已有缓存。若尚未建立缓存，命令会验证已安装的驱动，留待首次使用时选择
+切换时会重载空闲模块或刷新已有缓存。尚无缓存时留待首次使用再选定版本。若留下 `update-incomplete`，保持相关 VM 停机，检查 DKMS 和已加载的模块，排障后重试。
 
-切换中断并留下 `update-incomplete` 时，所有使用这对设备的 VM 都应保持停机。检查已加载模块和 DKMS 状态，排除故障后重新执行切换。若上次重新加载失败，重试时会验证驱动能否正常加载，成功后才清除标记
+### 虚拟机命令
 
-`idisp-ctl dkms-remove 0.7.1` 从宿主机所有内核卸载指定版本。请先确认没有 VM 依赖该版本，详见[卸载与清理](docs/uninstall.zh-CN.md)
-
-### 管理虚拟机
-
-示例中的 `200` 请替换为实际 VMID
+将 `200` 换成实际 VMID。完整命令见 `idisp-ctl help`。
 
 | 命令 | 用途 |
 | --- | --- |
 | `idisp-ctl status 200` | 查看服务和恢复状态 |
-| `journalctl -u pve-idisp-recover@200.service -n 50` | 查看最近 50 条服务日志 |
-| `idisp-ctl re-enroll 200` | 停机后确认配置变更，受保护的直通、QEMU 参数和 hook 不可改 |
+| `journalctl -u pve-idisp-recover@200.service -n 50 -o cat` | 查看近期 QMP 事件和恢复记录 |
+| `idisp-ctl re-enroll 200` | 停机后确认配置变更。直通设备、`args`、hook、BIOS 和机型受保护 |
 | `idisp-ctl unlock 200` | 排障后解锁，默认保留重启计数 |
-| `idisp-ctl disable 200` | 停用服务，保留 hook 和 `reboot=shutdown` |
+| `idisp-ctl disable 200` | 停用恢复服务，保留 hook 和 `reboot=shutdown` |
 
 ### 状态与日志
 
-用 `journalctl -u pve-idisp-recover@200.service -o cat` 查看服务日志，每条事件一行
+以下路径均相对于 `/opt/pve-idisp-guard/`。
 
-默认配置下，虚拟机请求重启时会看到
+- `driver/boot/<boot-id>/` 保存模块、硬件初始化参数、原生驱动设置和占用标记。驱动快照保留最近 3 次 DKMS 记录和前 2 次启动记录。
+- `vm/200/runtime/` 保存 `recovery-state.json`、`events.jsonl` 和 `control.log`。事件和控制日志按 4 MiB 轮转。VM 快照按类别和 hook 阶段各保留 3 份（`HISTORY_KEEP` 默认值）。启动准备和恢复快照最多保存 256 KiB 内核日志，hook 仅在失败时保存。
 
-```text
-VM 200 | QMP SHUTDOWN reason=guest-reset guest=true
-VM 200 | Reset requested, waiting 5s (0/3 starts used in 600s)
-```
-
-宿主机驱动状态位于 `/opt/pve-idisp-guard/driver/`。其中 `boot/<启动 ID>/` 保存模块缓存、硬件初始化参数、原生驱动设置和设备占用标记。`snapshots/dkms/` 保留最近 3 次安装记录，`snapshots/boot/` 保留前 2 次启动的诊断记录
-
-VM 200 的状态和历史记录位于 `/opt/pve-idisp-guard/vm/200/`
-
-脚本可读取该目录下的 `runtime/events.jsonl`，其中 QMP 记录的 `message` 字段保留完整事件
-
-每台 VM 的各类记录和每个 hook 阶段默认保留 3 份（`HISTORY_KEEP`），控制日志和事件日志按 4 MiB 轮转
-
-启动准备和恢复快照各保存最近最多 256 KiB 的内核日志，hook 仅在失败时保存内核日志。`pre-stop` 和 `post-pci-prepare` 不生成记录
-
-恢复前后通过 `other-vms.txt` 核对宿主机启动 ID、其他 VM 的配置摘要和进程标识
-
-服务启动时分别检查当前 VM 和宿主机驱动的临时目录，清理带进程号和随机后缀的遗留工作目录及未写完的状态、事件和驱动种子文件。目录被锁定时跳过本次清理，仍有对应进程或被打开的文件会保留
-
-清理不删除正式状态或锁定标记。若检查失败，服务继续启动，详情见 `runtime/control.log`
-
-## 测试范围
-
-在 Linux 下运行 `make check` 检查恢复策略、配置、命令行、hook 和 DKMS 流程。以 root 运行 `make check-integration` 模拟 QMP 事件和 PVE 操作。两者均不操作真实直通设备
+恢复时检查宿主机启动 ID、目标 VM 和直通设备，其他 VM 可独立启停。启动清理会跳过使用中的文件和锁，异常见 `control.log`。

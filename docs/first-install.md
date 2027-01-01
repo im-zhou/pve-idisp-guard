@@ -1,8 +1,8 @@
 # First installation
 
-[中文说明](first-install.zh-CN.md) · [Back to README](../README.md)
+[中文](first-install.zh-CN.md) · [README](../README.md) · [WinRE DMAR](#winre-dmar)
 
-Proxmox VE 9 (x86_64), reference kernel `7.0.14-32-pve`
+Proxmox VE 9 (x86_64). Reference kernel `7.0.14-32-pve`. Replace `200` with your VMID.
 
 | Device | PCI address | Hardware ID |
 | --- | --- | --- |
@@ -11,44 +11,35 @@ Proxmox VE 9 (x86_64), reference kernel `7.0.14-32-pve`
 
 ## Preparation
 
-- Configure PCI passthrough as shown above. Shut down the VM and confirm that the native drivers have reclaimed both devices.
-- Once the control tool is installed, run `idisp-ctl codec 0000:00:1f.3` and verify that the HDMI/DP codec at address 2 returns `0x8086281c`. This command queries only display audio.
-- The initial snapshot requires an active pipe A. If any output remains active at reset, the driver supports only pipe A / DDI A / DP-SST. `idisp-ctl check` does not verify display routing.
-- The HDA IOMMU group should contain only `00:1f.0`, `00:1f.3`, `00:1f.4` and `00:1f.5`. The project unbinds the SMBus and SPI drivers during passthrough.
-- Enable `snippets` on `local` storage and verify that it supports symlinks.
-- Integrate any existing hook and review the settings that `activate` will change (`hostpci0`, `hostpci1`, `args` and `hookscript`).
+- Stop the VM. Check `qm config 200 --current 1` against the table and confirm native driver ownership on the host.
+- The HDA IOMMU group should contain only `00:1f.0`, `.3`, `.4` and `.5`. SMBus and SPI drivers are unbound during passthrough.
+- Enable `snippets` on `local` storage with symlink support. Integrate any existing hook before `activate`, which changes `hostpci0`, `hostpci1`, `args` and `hookscript`.
 
-Check the current VM configuration before installing. Replace `200` with your VMID.
+### Displays
 
-```bash
-qm config 200 --current 1
-```
+Keep at least one display active for the initial snapshot. Use independent HDMI or DP-SST outputs on DDI A/B or TC1–TC4. The driver checks active pipes A–D at each reset. Switching ports needs no config change. `idisp-ctl check` skips display routing.
+
+A single DP-SST link on pipe A / DDI A can stay active. Other active routes require blanking at VM exit. MST, duplicate or unstable routes, active panel power sequencing, HDCP, VRR, PSR, DSC, FEC, port sync and joined pipes can block reset. `snapshot_blank_check` covers only the host at capture time.
+
+After `display shutdown verified`, look for `GPU close reset OK` and `faulted=0`. On failure, inspect the pipe and register values in `journalctl -k -b`. Leave the devices isolated.
 
 ## Installation
 
-Run these commands as root on the host from the project source root. Replace `200` with your VMID in all commands and file paths.
-
-Install the build dependencies and the headers for the running kernel.
+Run as root from the source root on the host. Stop on error. Skip `dkms-install` if this version is already installed for the running kernel.
 
 ```bash
 apt install --no-install-recommends "proxmox-headers-$(uname -r)" build-essential gcc-14 libjson-c-dev libelf-dev libssl-dev pahole jq dkms kmod psmisc zstd xz-utils gzip
-```
-
-### Install the host driver
-
-Run each command separately and stop on error. The final `.` refers to the source directory. If DKMS already lists this version, skip `dkms-install` and verify that the running kernel shows `installed`.
-
-```bash
 make install CC=gcc-14
 idisp-ctl dkms-install .
 idisp-ctl dkms-status
+idisp-ctl codec 0000:00:1f.3
 ```
 
-Programs, configuration, managed driver sources and runtime state live under `/opt/pve-idisp-guard/`. The command, Bash completion, systemd service and DKMS source entries are symlinks. DKMS manages its system build tree and kernel modules.
+Check for `installed` on the running kernel and codec ID `0x8086281c` at HDA address 2.
 
 ### Enroll a VM
 
-Create a separate configuration for each guest. The block stops if the configuration path already exists.
+Use one config per VM. Only one VM can own the pair at a time. Apply the optional [WinRE workaround](#winre-dmar) before `activate`.
 
 ```bash
 (
@@ -60,8 +51,6 @@ Create a separate configuration for each guest. The block stops if the configura
 )
 ```
 
-Run one command at a time. The first preparation caches the driver and samples the hardware for this host boot. Only one guest can use the device pair at a time.
-
 ```bash
 idisp-ctl check 200
 idisp-ctl prepare 200
@@ -71,9 +60,28 @@ idisp-ctl enable 200
 
 ## Verification
 
-1. Confirm that DKMS reports `installed`.
-2. Start the VM and run `idisp-ctl status 200`. Confirm that `phase` is `watch` and `locked` is `false`.
-3. Restart Windows. Confirm that the VM starts exactly once and that audio works.
-4. Shut down Windows normally and confirm that the VM stays stopped.
+Start the VM. Check `idisp-ctl status 200` for `phase=watch` and `locked=false`. Restart Windows once and verify audio after a single automatic start. A normal shutdown should leave the VM stopped.
 
-[Operations](../README.md#operations) · [Removal and cleanup](uninstall.md)
+## WinRE DMAR
+
+After `qm reset` followed by a BSOD, Windows entered automatic repair. Booting WinRE directly reproduced the same burst of `DMA Read NO_PASID` faults from `00:02.0` (reason `0x06`).
+
+When WinRE set up a Hyper-V SynIC event page, QEMU split a RAM region. VFIO briefly unmapped the iGPU's reserved memory (about 17 ms). The IOMMU blocked reads during scanout. The host logged 26 DMAR interrupts, then the count stopped rising. GPU reset succeeded. If faults continue or `faulted=1`, check the reset logs before restarting.
+
+### Optional workaround
+
+1. Stop the VM before the first `activate`. Run `qm showcmd 200 --pretty` and copy the last complete `-cpu` argument.
+2. Replace `hv_synic` and `hv_stimer` with `hv_synic=off` and `hv_stimer=off`. Keep the other CPU flags.
+3. In `/etc/pve/qemu-server/200.conf`, append the modified `-cpu` argument to `args:`. Add the line if missing. If `args:` already contains `-cpu`, edit it in place.
+
+The test host used this override with QEMU 11.0.3.
+
+```text
+-cpu host,-cet-ibt,-cet-ss,hv_evmcs,hv_ipi,hv_relaxed,hv_reset,hv_runtime,hv_spinlocks=0x1fff,hv_stimer=off,hv_synic=off,hv_time,hv_vapic,hv_vpindex,+kvm_pv_eoi,+kvm_pv_unhalt
+```
+
+Check the final `-cpu` in `qm showcmd` before activation and after PVE upgrades. Once enrolled, the VM's `args` are protected. Neither `disable` nor `re-enroll` permits changing them in place.
+
+With both options off, WinRE added **0** DMAR interrupts. Compare `grep -i dmar /proc/interrupts` before and after boot and check `journalctl -k -b`. [QEMU synthetic timers](https://www.qemu.org/docs/master/system/i386/hyperv.html) require SynIC. Disabling them can increase idle CPU usage on Windows.
+
+[Operations](../README.md#operations) · [Uninstall](uninstall.md)
