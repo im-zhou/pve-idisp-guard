@@ -312,10 +312,15 @@ void pair_live_contain(void)
 		if(p && p->dev.driver && !strcmp(p->dev.driver->name,"pve-idisp-live")){
 			u16 mask=PCI_COMMAND_MASTER|PCI_COMMAND_MEMORY;
 
-			if(pci_read_config_word(p,PCI_COMMAND,&c) ||
-			   pci_write_config_word(p,PCI_COMMAND,c&~mask) ||
+			u16 before;
+
+			if(pci_read_config_word(p,PCI_COMMAND,&before) ||
+			   pci_write_config_word(p,PCI_COMMAND,before&~mask) ||
 			   pci_read_config_word(p,PCI_COMMAND,&c) || (c&mask))
 				pci_err(p,"cannot verify containment, keep device isolated\n");
+			else
+				pci_info(p,"fault containment PCI_COMMAND=%04x->%04x, DMA idle unverified\n",
+					 before,c);
 		}
 		if(p)pci_dev_put(p);
 	}

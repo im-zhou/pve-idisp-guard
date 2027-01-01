@@ -18,6 +18,7 @@
 #define RUNNING (ENABLE | BIT(30))
 #define PORT_ID(f) (((f) >> 27) & 15)
 #define MODE(f) (((f) >> 24) & 7)
+#define MODE_HDMI 0
 #define DP_SST 2
 #define AUD_PIN 0x650c0
 #define ELD(i) BIT(4 * (i))
@@ -44,7 +45,7 @@ int pair_display_scan(void __iomem *g, struct pair_display *d)
 		f = d->func[i] = readl(g + FUNC(i));
 		port = PORT_ID(f); /* TGL encoding: A, B, reserved, TC1..TC4 */
 		if (!(f & ENABLE) || !port || port == 3 || port > 7 ||
-		    (ports & BIT(port)) || (MODE(f) != 0 && MODE(f) != DP_SST)) {
+		    (ports & BIT(port)) || (MODE(f) != MODE_HDMI && MODE(f) != DP_SST)) {
 			pr_err("pve_idisp_live: unsupported route pipe=%c conf=%08x func=%08x port=%u mode=%u duplicate=%d\n",
 			       'A' + i, conf, f, port, MODE(f), !!(ports & BIT(port)));
 			return -EOPNOTSUPP;
@@ -178,9 +179,13 @@ static int check_link(void __iomem *g, unsigned int i, u32 f)
 		tp = readl(g + TP(i));
 		status = readl(g + TP(i) + 4);
 	}
+	/* Windows can leave DP VC_PAYLOAD set in HDMI mode (0x88030500).
+	 * The scan already excluded MST and UHBR. Only DP-SST has a DP
+	 * transport to validate. Preserve bit 8 and check it on both paths.
+	 */
 	if ((f & BIT(9)) || (sync & BIT(4)) || ((vrr | psr) & ENABLE) ||
 	    (join & 0xe0300000U) || (dsc & 0x80008000U) ||
-	    (MODE(f) == DP_SST ? !normal_sst(tp, status) : (f & VC_PAYLOAD))) {
+	    (MODE(f) == DP_SST && !normal_sst(tp, status))) {
 		pr_err("pve_idisp_live: unsupported pipe=%c func=%08x sync=%08x vrr=%08x psr=%08x join=%08x dsc=%08x tp=%08x status=%08x\n",
 		       'A' + i, f, sync, vrr, psr, join, dsc, tp, status);
 		return -EOPNOTSUPP;
@@ -290,7 +295,7 @@ static int disable_link(void __iomem *g, unsigned int i, u32 f)
 	if (MODE(f) == DP_SST && !normal_sst(readl(g + TP(i)), readl(g + TP(i) + 4)))
 		return -ESTALE;
 	writel(0, g + FUNC(i) + 4);
-	/* Match i915's SST disable: clear enable, port and mode only. */
+	/* Match i915 HDMI/SST disable: clear enable, port and mode only. */
 	writel(f & 0x00ffffffU, g + FUNC(i));
 	if ((readl(g + FUNC(i)) & (0xff000000U | VC_PAYLOAD)) != (f & VC_PAYLOAD))
 		return -EIO;

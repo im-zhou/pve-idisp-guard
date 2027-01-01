@@ -153,10 +153,6 @@ static void test_sst_payload(void)
 
 	tc1();
 	add(2, 2, 0);
-	REG(FUNC(2)) |= BIT(8);
-	assert(!pair_display_scan(g, &d));
-	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && !writes);
-	REG(FUNC(2)) &= ~BIT(8);
 	REG(FUNC(0)) |= BIT(9);
 	assert(!pair_display_scan(g, &d));
 	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && !writes);
@@ -169,6 +165,52 @@ static void test_sst_payload(void)
 		assert(pair_display_scan(g, &d) == -EOPNOTSUPP && !writes);
 	}
 	puts("display: TC1 SST payload replay, transport guards and readback passed");
+}
+
+/* VM108 close: pipe A TC3 SST and pipe B DDI A HDMI. Unrecorded
+ * registers use fixture defaults. HDMI must not touch the DP transport.
+ */
+static void dual_hdmi(u32 a, u32 b)
+{
+	reset();
+	add(0, 6, DP_SST);
+	add(1, 1, MODE_HDMI);
+	REG(FUNC(0)) = a;
+	REG(FUNC(1)) = b;
+	REG(FUNC(1) + 0x400) = 0x00104811;
+	REG(TP(1)) = ~0U;
+}
+
+static void test_hdmi_payload(void)
+{
+	struct pair_display d;
+
+	for (unsigned int n = 0; n < 8; n++) {
+		u32 a = 0xb2030006 | ((n & 1) << 8);
+		u32 b = 0x88030000 | ((n & 2) << 7) | ((n & 4) << 8);
+
+		dual_hdmi(a, b);
+		assert(!pair_display_scan(g, &d) && d.active == 3);
+		assert(!pair_display_preflight(g, &d) && !writes);
+		assert(!pair_display_blank(g, &d));
+		assert(pair_display_quiet(g, REG(PAIR_PW), false));
+		assert(REG(FUNC(0)) == (a & 0xffffff) && REG(FUNC(1)) == (b & 0xffffff));
+		assert(REG(TP(1)) == ~0U && !(REG(TP(0)) & ENABLE));
+		assert(REG(BUF(b)) == IDLE && !REG(CLK(1)));
+	}
+	dual_hdmi(0xb2030006, 0x88030500);
+	assert(!pair_display_scan(g, &d));
+	lose_vc = true;
+	assert(pair_display_blank(g, &d) == -EIO && REG(BUF(d.func[1])) == ENABLE);
+
+	dual_hdmi(0xb2030106, 0x88030500 | BIT(9));
+	assert(!pair_display_scan(g, &d));
+	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && !writes);
+	dual_hdmi(0xb2030106, 0x88030500);
+	REG(TP(0)) |= TP_MST;
+	assert(!pair_display_scan(g, &d));
+	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && !writes);
+	puts("display: TC3 + HDMI payload, transport guards and readback passed");
 }
 
 static void test_reset_gate(void)
@@ -198,6 +240,7 @@ int main(void)
 
 	test_reset_gate();
 	test_sst_payload();
+	test_hdmi_payload();
 	reset();
 	assert(!pair_display_scan(g, &d));
 	assert(pair_display_plan(&d) == PAIR_RESET_DARK);
