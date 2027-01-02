@@ -463,11 +463,156 @@ hardware_check() (
     printf 'Host preflight failures: %d. Pipe routing, link features and guest resets still require verification.\n' "$failures"
     (( failures == 0 ))
 )
+# Keep the same active PCI rows for the API, the on-disk baseline and the
+# pre-start hook. Never interpret devices inside snapshots as live devices.
+pci_rows() {
+    LC_ALL=C awk '
+        /^\[/ { history = 1 }
+        !history && /^[[:space:]]*hostpci/ {
+            if ($0 !~ /^hostpci(0|[1-9][0-9]*):/) exit 1
+            key = substr($0, 1, index($0, ":") - 1)
+            sub(/^[^:]+:[[:space:]]*/, "")
+            if (seen[key]++ || !length || /[[:space:]]/) exit 1
+            print key, $0
+        }
+    ' "$1" | LC_ALL=C sort
+}
+api_pci_rows() {
+    jq -er 'to_entries[] | select(.key | startswith("hostpci")) |
+        if (.key | test("^hostpci(0|[1-9][0-9]*)$")) and
+           (.value | type == "string" and test("^[^[:space:]]+$"))
+        then .key + " " + .value else error("invalid PCI configuration") end' <<< "$1" | LC_ALL=C sort
+}
+# Ask PVE to validate the mapping against this node. Multiple alternatives
+# cannot be pinned before PVE chooses a free device, so refuse them.
+pci_mapping() {
+    perl -MPVE::Mapping::PCI -e '
+        my $id = shift;
+        my $devices = PVE::Mapping::PCI::find_on_current_node($id);
+        die "expected one local PCI mapping for $id\n" unless $devices && @$devices == 1;
+        my $cfg = PVE::Mapping::PCI::config();
+        PVE::Mapping::PCI::assert_valid($id, $devices->[0], $cfg->{ids}->{$id});
+        print $devices->[0]->{path}, "\n";
+    ' -- "$1"
+}
+pci_target() {
+    local value=$1 item key target= mapping=
+    local -a fields
+    local -A seen=()
+    [[ $value != ,* && $value != *, && $value != *,,* ]] || return 1
+    IFS=, read -ra fields <<< "$value"
+    for item in "${fields[@]}"; do
+        if [[ $item != *=* ]]; then item=host=$item; fi
+        key=${item%%=*}
+        [[ $key =~ ^[a-z][a-z0-9_-]*$ && -n ${item#*=} ]] || return 1
+        [[ ! ${seen[$key]+set} ]] || return 1
+        seen[$key]=1
+        case $key in
+            host) target=${item#*=} ;;
+            mapping) mapping=${item#*=} ;;
+        esac
+    done
+    if [[ -n $mapping ]]; then
+        [[ -z $target && $mapping =~ ^[a-zA-Z][a-zA-Z0-9_.-]*$ ]] || return 1
+        target=$(pci_mapping "$mapping") || return 1
+    fi
+    [[ -n $target && $target != ';'* && $target != *';' && $target != *';;'* &&
+       $target != *[[:space:]]* ]] || return 1
+    printf '%s\n' "${target,,}"
+}
+pci_group_number() {
+    local group
+    group=$(readlink -e "/sys/bus/pci/devices/$1/iommu_group") || return 1
+    [[ -d $group && ${group##*/} =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${group##*/}"
+}
+# Persist the resolved addresses and PCI IDs, never boot-specific group numbers.
+# The two protected rows come first, regardless of hostpci index or file order.
+pci_inventory() (
+    local rows=$1 mode=$2 key value target addr path bdf id group gpu_group hda_group gpu= hda=
+    local -A seen=()
+    local -a addresses paths extras=()
+    gpu_group=$(pci_group_number "$GPU_BDF") && hda_group=$(pci_group_number "$HDA_BDF") ||
+        { fail 'cannot resolve protected PCI groups'; exit 1; }
+    while read -r key value; do
+        target=$(pci_target "$value") || { fail "$key must specify an unambiguous PCI target"; exit 1; }
+        IFS=';' read -ra addresses <<< "$target"
+        for addr in "${addresses[@]}"; do
+            [[ $addr =~ ^([0-9a-f]{4}:)?[0-9a-f]{2}:[01][0-9a-f](\.[0-7])?$ ]] ||
+                { fail "$key must specify a valid PCI address"; exit 1; }
+            [[ $addr == *:*:* ]] || addr=0000:$addr
+            if [[ $addr == *.* ]]; then
+                paths=("/sys/bus/pci/devices/$addr")
+            else
+                paths=(/sys/bus/pci/devices/"$addr".[0-7])
+            fi
+            (( ${#paths[@]} )) || { fail "no devices for $key $addr"; exit 1; }
+            for path in "${paths[@]}"; do
+                bdf=${path##*/}
+                [[ $bdf =~ \.[0-7]$ ]] || { fail "no devices for $key $addr"; exit 1; }
+                [[ ! ${seen[$bdf]+set} ]] || { fail "$key duplicates PCI device $bdf"; exit 1; }
+                seen[$bdf]=1
+                if [[ $bdf == "$GPU_BDF" || $bdf == "$HDA_BDF" ]]; then
+                    [[ $target != *';'* && $addr == *.* && ,$value, != *,mdev=* ]] ||
+                        { fail "$key must specify one protected PCI function"; exit 1; }
+                    [[ $mode == activate || ,$value, == *,driver=keep,* ]] ||
+                        { fail "$key must retain driver=keep"; exit 1; }
+                fi
+                id=$(pci_id "$bdf") && group=$(pci_group_number "$bdf") ||
+                    { fail "cannot identify $key $bdf or its IOMMU group"; exit 1; }
+                case $bdf in
+                    "$GPU_BDF") [[ $id == "$GPU_ID" ]] || { fail 'GPU PCI ID differs'; exit 1; }
+                        gpu="$key $bdf $id" ;;
+                    "$HDA_BDF") [[ $id == "$HDA_ID" ]] || { fail 'HDA PCI ID differs'; exit 1; }
+                        hda="$key $bdf $id" ;;
+                    *)
+                        if [[ $group == "$gpu_group" || $group == "$hda_group" ||
+                              $'\n'$HDA_GROUP$'\n' == *$'\n'"$bdf"$'\n'* ]]; then
+                            fail "$key $bdf conflicts with protected PCI devices (IOMMU group $group)"
+                            exit 1
+                        fi
+                        extras+=("$key $bdf $id") ;;
+                esac
+                if [[ $mode == review ]]; then printf '%s %s %s IOMMU group %s\n' "$key" "$bdf" "$id" "$group" >&2; fi
+            done
+        done
+    done <<< "$rows"
+    [[ -n $gpu && -n $hda ]] || { fail "VM must specify both $GPU_BDF and $HDA_BDF"; exit 1; }
+    printf '%s\n' "$gpu" "$hda" "${extras[@]}"
+)
+# Before the first inventory existed, activate required explicit full BDFs.
+# Recover those roles from the old file without probing removed peripherals.
+pci_baseline_roles() {
+    local old=$1 inventory=$2
+    if [[ -e $inventory || -L $inventory ]]; then
+        [[ -s $inventory && ! -L $inventory ]] || return 1
+        head -n 2 "$inventory"
+    else
+        pci_rows "$old" | awk -v gpu="$GPU_BDF" -v hda="$HDA_BDF" -v gid="$GPU_ID" -v hid="$HDA_ID" '
+            { split($2, field, ",") }
+            field[1] == gpu { g=$1; ng++ }
+            field[1] == hda { h=$1; nh++ }
+            END { if (ng!=1 || nh!=1) exit 1; print g, gpu, gid; print h, hda, hid }
+        '
+    fi
+}
+verify_pci_start() {
+    local rows actual expected file=$STATE_DIR/expected-pci
+    rows=$(pci_rows "$VM_CONFIG") || { fail 'cannot read active PCI configuration'; return 1; }
+    actual=$(pci_inventory "$rows" start) || return 1
+    if [[ -e $file || -L $file ]]; then
+        [[ -s $file && ! -L $file ]] || { fail 'invalid PCI inventory'; return 1; }
+        expected=$(cat "$file") || return 1
+    else
+        expected=$(pci_baseline_roles "$STATE_DIR/expected-vm.conf" "$file") || return 1
+    fi
+    [[ $actual == "$expected" ]] || fail "PCI identity changed or unrecorded; review with idisp-ctl re-enroll $VMID"
+}
 # Compare active PVE keys independent of order. Keep snapshot sections opaque.
 vm_config_matches() {
     local old=$1 new=$2 policy=$3
     [[ -s $old && -s $new ]] || return 1
-    LC_ALL=C awk -v policy="$policy" '
+    LC_ALL=C awk -v policy="$policy" -v gpu="${4:-}" -v hda="${5:-}" '
         # Only these complete keys may also appear in a pending update.
         # PVE still validates resource limits and guest configuration.
         function flexible(k) {
@@ -556,6 +701,11 @@ vm_config_matches() {
             if (seen[file,key]++) exit 1
             if (key ~ /^(hostpci[0-9]+|args|hookscript|bios|machine)$/) {
                 if ($0 ~ /:[[:space:]]*$/) exit 1
+                if (key ~ /^hostpci/) {
+                    pci_count[file]++
+                    # Only an explicit review with verified roles can change peripherals.
+                    if (policy == "review" && gpu && hda && key != gpu && key != hda) next
+                }
             } else {
                 if (policy == "review") next
                 if (flexible(key) || key ~ /^unused[0-9]+$/) next
@@ -581,7 +731,9 @@ vm_config_matches() {
             if (pending_seen && !pending_fields) exit 1
             if (file != 2 || length(expected) || snapshots[1] != snapshots[2]) exit 1
             if (boot[1] != boot[2] && boot_order(1) != boot_order(2)) exit 1
-            split("hostpci0 hostpci1 args hookscript", required)
+            if (pci_count[1] < 2 || pci_count[2] < 2) exit 1
+            if (gpu && hda && (!seen[1,gpu] || !seen[1,hda])) exit 1
+            split("args hookscript", required)
             for (i in required) if (!seen[1,required[i]]) exit 1
         }
     ' "$old" "$new"
@@ -590,7 +742,8 @@ vm_config_matches() {
 # Run in a subshell so the cleanup trap and lock are local to this operation.
 re_enroll() (
     set -e
-    local baseline=$STATE_DIR/expected-vm.conf work answer
+    local baseline=$STATE_DIR/expected-vm.conf inventory=$STATE_DIR/expected-pci work answer
+    local rows roles devices gpu_key hda_key current driverfd had_inventory=0
     [[ -s $baseline && ! -L $baseline ]] || fail 'missing or invalid VM baseline'
     exec 9>"$STATE_DIR/re-enroll.lock"
     flock -n 9 || fail 'another re-enrollment is running'
@@ -599,24 +752,50 @@ re_enroll() (
     trap 'rm -rf -- "$work"' EXIT
     cp "$baseline" "$work/previous"
     cp "$VM_CONFIG" "$work/candidate"
-    if diff -u --label enrolled --label current "$work/previous" "$work/candidate"; then
-        echo 'VM baseline already current'
-        exit 0
-    else
+    diff -u --label enrolled --label current "$work/previous" "$work/candidate" ||
         [[ $? == 1 ]] || fail 'cannot compare VM configurations'
+    profile_ok
+    if [[ -e $inventory || -L $inventory ]]; then
+        root_file_ok "$inventory"
+        cp "$inventory" "$work/old-pci"
+        had_inventory=1
     fi
-    vm_config_matches "$work/previous" "$work/candidate" review ||
+    roles=$(pci_baseline_roles "$work/previous" "$work/old-pci") || fail 'cannot identify enrolled PCI pair'
+    rows=$(pci_rows "$work/candidate") || fail 'invalid PCI configuration'
+    devices=$(pci_inventory "$rows" review)
+    [[ $(head -n 2 <<< "$devices") == "$roles" ]] || fail 'protected GPU or HDA slot changed'
+    read -r gpu_key _ <<< "$roles"
+    read -r hda_key _ <<< "${roles#*$'\n'}"
+    vm_config_matches "$work/previous" "$work/candidate" review "$gpu_key" "$hda_key" ||
         fail 'protected fields, snapshots, pending changes or invalid configuration; refusing update'
+    printf '%s\n' "$devices" > "$work/pci"
+    if (( !had_inventory )); then printf '%s\n' "$roles" > "$work/old-pci"; fi
+    if diff -u --label enrolled-pci --label current-pci "$work/old-pci" "$work/pci"; then
+        if cmp -s "$work/previous" "$work/candidate"; then echo 'VM baseline already current'; exit 0; fi
+    else
+        [[ $? == 1 ]] || fail 'cannot compare PCI inventories'
+    fi
     read -r -p "Update VM $VMID baseline? Type yes: " answer
     [[ $answer == yes ]] || fail 'cancelled'
+    driver_lock -n
     stopped
+    profile_ok
+    current=$(pci_inventory "$rows" confirm)
+    [[ $current == "$devices" ]] || fail 'PCI devices changed during review'
+    if (( had_inventory )); then
+        cmp -s "$work/old-pci" "$inventory" || fail 'PCI inventory changed during review'
+    else
+        [[ ! -e $inventory && ! -L $inventory ]] || fail 'PCI inventory appeared during review'
+    fi
     cmp -s "$work/previous" "$baseline" && cmp -s "$work/candidate" "$VM_CONFIG" ||
         fail 'configuration changed during review'
     local backup
     backup=$(mktemp -d "$TMP_DIR/baseline.$$.XXXXXXXX")
     cp "$work/previous" "$backup/expected-vm.conf"
+    cp "$work/old-pci" "$backup/expected-pci"
     archive_record baseline "$backup"
     chmod 600 "$work/candidate"
+    mv -T "$work/pci" "$inventory"
     mv -T "$work/candidate" "$baseline"
     printf 'VM %s baseline updated.\n' "$VMID"
 )
@@ -1201,12 +1380,11 @@ dkms_install() (
     printf 'Verified DKMS installation. Logs: %s/dkms\n' "$DRIVER_DIR/snapshots"
 )
 api_config() { pvesh get "/nodes/$(basename "$(readlink -f /etc/pve/local)")/qemu/$VMID/config" --output-format json; }
-# Match a single device exactly before changing any PVE configuration.
 keep_driver() {
-    jq -er --arg key "$2" --arg bdf "$3" '
-        .[$key] | strings | split(",") | select(.[0] == $bdf) |
+    jq -er --arg key "$2" '
+        .[$key] | strings | split(",") |
         map(select(startswith("driver=") | not)) + ["driver=keep"] | join(",")
-    ' <<< "$1" || fail "$2 must specify $3"
+    ' <<< "$1"
 }
 install_hook() {
     local hook_id=$1 hook hook_path
@@ -1300,7 +1478,7 @@ admin_main() (
     load_admin_config "$2"
     if [[ $action == prepare ]]; then init_dirs; fi
     case $action in
-        re-enroll|prepare) use_tmp_dir ;;
+        re-enroll|prepare|activate) use_tmp_dir ;;
     esac
     case $action in
         re-enroll|prepare|activate)
@@ -1338,11 +1516,21 @@ admin_main() (
             [[ ! -e $STATE_DIR/expected-vm.conf ]] || fail 'VM already enrolled'
             # PVE may already hold its configuration lock while waiting for a hook.
             exec {driverfd}<&-
-            local before after gpu hda args digest channel hook_id
+            local before after gpu hda args digest channel hook_id rows devices gpu_key hda_key expected work actual
             before=$(api_config)
             jq -e 'has("lock") | not' <<< "$before" >/dev/null || fail 'PVE VM configuration lock present'
-            gpu=$(keep_driver "$before" hostpci0 "$GPU_BDF")
-            hda=$(keep_driver "$before" hostpci1 "$HDA_BDF")
+            rows=$(api_pci_rows "$before") || fail 'VM must specify valid PCI entries'
+            devices=$(pci_inventory "$rows" activate)
+            actual=$(pci_rows "$VM_CONFIG") || fail 'invalid active PCI configuration'
+            [[ $actual == "$rows" ]] && awk 'toupper($0) ~ /^\[PENDING\]/ {exit 1}' "$VM_CONFIG" ||
+                fail 'PCI configuration differs or VM changes are pending'
+            read -r gpu_key _ <<< "$devices"
+            read -r hda_key _ <<< "${devices#*$'\n'}"
+            gpu=$(keep_driver "$before" "$gpu_key")
+            hda=$(keep_driver "$before" "$hda_key")
+            expected=$(jq -c --arg g "$gpu_key" --arg h "$hda_key" --arg gpu "$gpu" --arg hda "$hda" \
+                '.[$g]=$gpu | .[$h]=$hda' <<< "$before")
+            rows=$(api_pci_rows "$expected")
             [[ -z $(jq -r '.hookscript // ""' <<< "$before") || $arg == --replace-hook ]] || fail 'existing hook requires explicit replacement or integration'
             args=$(jq -r '.args // ""' <<< "$before")
             [[ $args != *-action* && $args != *-no-reboot* && $args != *idisp-qmp* ]] || fail 'conflicting QEMU action policy or event channel'
@@ -1351,12 +1539,27 @@ admin_main() (
             hook_id="$STORAGE:snippets/pve-idisp-guard-$VMID.sh"
             install_hook "$hook_id"
             digest=$(jq -er .digest <<< "$before")
-            qm set "$VMID" --digest "$digest" --hostpci0 "$gpu" --hostpci1 "$hda" --args "$args" --hookscript "$hook_id"
+            qm set "$VMID" --digest "$digest" "--$gpu_key" "$gpu" "--$hda_key" "$hda" --args "$args" --hookscript "$hook_id"
             after=$(api_config)
-            jq -e --arg gpu "$gpu" --arg hda "$hda" --arg args "$args" --arg hook "$hook_id" \
-                '.hostpci0==$gpu and .hostpci1==$hda and .args==$args and .hookscript==$hook' <<< "$after" >/dev/null ||
+            jq -e --arg args "$args" --arg hook "$hook_id" \
+                '.args==$args and .hookscript==$hook' <<< "$after" >/dev/null ||
                 fail 'activation verification failed'
-            cp "$VM_CONFIG" "$STATE_DIR/expected-vm.conf"
+            driver_lock -s
+            stopped; profile_ok
+            work=$(mktemp -d "$TMP_DIR/baseline.$$.XXXXXXXX")
+            trap 'rm -rf -- "$work"' EXIT
+            cp "$VM_CONFIG" "$work/candidate"
+            actual=$(api_pci_rows "$after")
+            [[ $actual == "$rows" ]] || fail 'PCI activation verification failed'
+            actual=$(pci_rows "$work/candidate")
+            [[ $actual == "$rows" ]] || fail 'PCI configuration changed during activation'
+            actual=$(pci_inventory "$rows" confirm)
+            [[ $actual == "$devices" ]] || fail 'PCI devices changed during activation'
+            vm_config_matches "$work/candidate" "$work/candidate" review "$gpu_key" "$hda_key" ||
+                fail 'invalid or pending VM configuration at activation'
+            printf '%s\n' "$devices" > "$work/pci"
+            mv -T "$work/pci" "$STATE_DIR/expected-pci"
+            mv -T "$work/candidate" "$STATE_DIR/expected-vm.conf"
             printf 'Activated VM %s hook and QEMU policy. VM remains stopped.\n' "$VMID"
             ;;
         enable)
@@ -1455,7 +1658,7 @@ hook_main() (
     exec {logfd}>&-
     case $3 in
         pre-start)
-            auto_gate; guard; pair_available
+            auto_gate; guard; pair_available; verify_pci_start
             trap 'result=$?; trap - ERR; (restore_native) > "$run/restore-after-refusal.txt" 2>&1; exit "$result"' ERR
             handoff
             auto_gate

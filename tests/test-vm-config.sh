@@ -160,6 +160,10 @@ cp "$old" "$STATE_DIR/original"
 # Use independent shells so conditional calls cannot suppress Bash errexit.
 run_review() {
     bash -ec 'source runtime/idisp-functions.sh
+        load_driver
+        profile_ok() { :; }; driver_lock() { :; }
+        pci_group_number() { if [[ $1 == "$GPU_BDF" ]]; then echo 1; else echo 2; fi; }
+        pci_id() { if [[ $1 == "$GPU_BDF" ]]; then echo "$GPU_ID"; else echo "$HDA_ID"; fi; }
         STATE_DIR=$1 VM_CONFIG=$1/current VMID=9001
         IDISP_HOME=$STATE_DIR TMP_DIR=$STATE_DIR/tmp SNAP_DIR=$STATE_DIR/snapshots HISTORY_KEEP=3
         mkdir -p -m 700 "$TMP_DIR" "$SNAP_DIR"

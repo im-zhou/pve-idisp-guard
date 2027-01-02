@@ -45,6 +45,7 @@ check: userspace build/test-codec build/test-display build/test-policy build/idi
 	bash tests/test-runtime.sh
 	bash tests/test-hardware.sh
 	bash tests/test-vm-config.sh
+	bash tests/test-pci.sh
 	bash tests/test-cli.sh
 	bash tests/test-state.sh
 	bash tests/test-dkms.sh

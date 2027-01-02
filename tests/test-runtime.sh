@@ -116,6 +116,7 @@ grep -q 'update incomplete' "$dir/blocked"
         if flock -n "$DRIVER_DIR" true; then exit 90; fi
     }
     guard() { update_complete; }
+    verify_pci_start() { :; }
     handoff() { echo "$VMID" > "$BOOT_STATE/owner"; }
     native_owners() { :; }
     restore_devices() { echo "$VMID" > "$dir/restored"; }

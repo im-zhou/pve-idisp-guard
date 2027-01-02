@@ -187,6 +187,22 @@ echo 'VMID, explicit path and Bash completion checks passed'
     conf=$IDISP_HOME/config/200.conf
     cp examples/adlp.conf "$conf"
     kernel_ok() { :; }; profile_ok() { :; }; artifact_ok() { :; }
+    pci_id() {
+        case $1 in
+            "$GPU_BDF") echo "$GPU_ID" ;;
+            "$HDA_BDF") echo "$HDA_ID" ;;
+            0000:03:00.0) echo 8086:2725 ;;
+            *) return 1 ;;
+        esac
+    }
+    pci_group_number() {
+        case $1 in
+            "$GPU_BDF") echo 1 ;;
+            "$HDA_BDF") echo 2 ;;
+            0000:03:00.0) echo "${WIFI_GROUP:-3}" ;;
+            *) return 1 ;;
+        esac
+    }
     stopped() { [[ ! -e $IDISP_HOME/running ]] || fail 'VM still running'; }
     native_owners() { :; }; codec() { :; }
     pvesm() { echo "$IDISP_HOME/snippet"; }
@@ -195,13 +211,15 @@ echo 'VMID, explicit path and Bash completion checks passed'
     cache_dkms_module() { begin_boot; mkdir "$BOOT_STATE/dkms"; }
     prepare_boot() { [[ $MODULE_ORIGIN == dkms-boot ]]; echo seed > "$BOOT_STATE/seed.conf"; }
     qm() {
-        [[ $1 == set && $2 == 200 && $3 == --digest && $4 == abc && $5 == --hostpci0 &&
-           $7 == --hostpci1 && $9 == --args && ${11} == --hookscript ]]
-        jq -n --arg gpu "$6" --arg hda "$8" --arg args "${10}" --arg hook "${12}" \
-            '{hostpci0:$gpu,hostpci1:$hda,args:$args,hookscript:$hook}' > "$IDISP_HOME/api"
+        [[ $1 == set && $2 == 200 && $3 == --digest && $4 == abc && $5 == --hostpci11 &&
+           $7 == --hostpci4 && $9 == --args && ${11} == --hookscript ]]
+        jq --arg gpu "$6" --arg hda "$8" --arg args "${10}" --arg hook "${12}" \
+            'del(.digest) | .hostpci11=$gpu | .hostpci4=$hda | .args=$args | .hookscript=$hook' \
+            "$IDISP_HOME/api" > "$IDISP_HOME/new-api"
+        mv "$IDISP_HOME/new-api" "$IDISP_HOME/api"
         jq -r 'to_entries[] | "\(.key): \(.value)"' "$IDISP_HOME/api" > "$VM_CONFIG"
     }
-    echo '{"digest":"abc","hostpci0":"0000:00:02.0,pcie=1","hostpci1":"0000:00:1f.3","args":"-cpu host"}' > "$IDISP_HOME/api"
+    echo '{"digest":"abc","hostpci0":"03:00.0,pcie=1","hostpci11":"0000:00:02.0,pcie=1","hostpci4":"00:1f.3","args":"-cpu host"}' > "$IDISP_HOME/api"
     touch "$IDISP_HOME/running"
     reject 'VM still running' prepare "$conf"
     [[ ! -L $IDISP_HOME/snippet ]]
@@ -209,22 +227,38 @@ echo 'VMID, explicit path and Bash completion checks passed'
     admin_main prepare "$conf"
     load_config "$conf"
     cp "$IDISP_HOME/api" "$IDISP_HOME/original"
-    for change in 'del(.hostpci1)' '.hostpci0="0000:00:02.0;0000:01:00.0"' '.hostpci1="0000:00:1f.30"'; do
+    WIFI_GROUP=1 reject 'conflicts with protected' activate 200
+    for change in 'del(.hostpci4)' '.hostpci11="0000:00:02.0;0000:01:00.0"' '.hostpci4="0000:00:1f.30"'; do
         jq "$change" "$IDISP_HOME/original" > "$IDISP_HOME/api"
         reject 'must specify' activate 200
         [[ ! -L $IDISP_HOME/snippet && ! -e $STATE_DIR/expected-vm.conf ]]
     done
-    sed 's/pcie=1/pcie=1,driver=default/' "$IDISP_HOME/original" > "$IDISP_HOME/api"
+    jq '.hostpci11 += ",driver=default"' "$IDISP_HOME/original" > "$IDISP_HOME/api"
+    jq -r 'del(.digest) | to_entries[] | "\(.key): \(.value)"' "$IDISP_HOME/api" > "$VM_CONFIG"
+    printf '[PENDING]\nhostpci3: 05:00.0\n' >> "$VM_CONFIG"
+    reject 'changes are pending' activate 200
+    sed -i '/^\[PENDING\]/,$d' "$VM_CONFIG"
     admin_main activate 200
     cmp "$VM_CONFIG" "$STATE_DIR/expected-vm.conf"
     jq -e --arg socket "$QMP_SOCKET" '.hookscript=="local:snippets/pve-idisp-guard-200.sh" and
-        .hostpci0=="0000:00:02.0,pcie=1,driver=keep" and
-        .hostpci1=="0000:00:1f.3,driver=keep" and (.args|contains($socket)) and
+        .hostpci0=="03:00.0,pcie=1" and .hostpci11=="0000:00:02.0,pcie=1,driver=keep" and
+        .hostpci4=="00:1f.3,driver=keep" and (.args|contains($socket)) and
         (.args|startswith("-cpu host "))' "$IDISP_HOME/api" >/dev/null
     [[ -L $IDISP_HOME/snippet && -x $STATE_DIR/hook.sh ]]
     grep -F " hook $(printf '%q' "$conf") " "$STATE_DIR/hook.sh" >/dev/null
     hook_main "$conf" 200 pre-stop
     hook_main "$conf" 200 post-pci-prepare
+    handoff() { touch "$IDISP_HOME/started"; }
+    WIFI_GROUP=2
+    set +e
+    (set -e; hook_main "$conf" 200 pre-start) > "$IDISP_HOME/log" 2>&1
+    rc=$?
+    set -e
+    [[ $rc != 0 && ! -e $IDISP_HOME/started ]]
+    grep -Fq 'conflicts with protected' "$IDISP_HOME/log"
+    unset WIFI_GROUP
+    hook_main "$conf" 200 pre-start
+    [[ -e $IDISP_HOME/started ]]
     [[ ! -e $SNAP_DIR/hook-pre-stop && ! -e $SNAP_DIR/hook-post-pci-prepare ]]
     echo 'Fresh enrollment and hook checks passed'
 )
