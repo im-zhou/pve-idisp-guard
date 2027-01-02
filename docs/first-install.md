@@ -19,7 +19,11 @@ Proxmox VE 9 (x86_64). Builds verified against `7.0.14-25-pve` and `7.0.14-37-pv
 
 Keep at least one display active for the initial snapshot. Use independent HDMI or DP-SST outputs on DDI A/B or TC1–TC4. The driver checks active pipes A–D at each reset. Switching ports needs no config change. `idisp-ctl check` skips display routing.
 
-A single DP-SST link on pipe A / DDI A can stay active. Other active routes require blanking at VM exit. MST, duplicate or unstable routes, active panel power sequencing, HDCP, VRR, PSR, DSC, FEC, port sync and joined pipes can block reset. `snapshot_blank_check` covers only the host at capture time.
+A single DP-SST link on pipe A / DDI A can stay active. Other active routes require blanking at VM exit. MST, duplicate or unstable routes, active panel power sequencing, PSR, DSC, FEC, port sync and joined pipes can block reset. `snapshot_blank_check` covers only the host at capture time.
+
+**The 0.8.1 display changes have only been tested offline.** On close, the driver can attempt to disable VRR on independent DP-SST links with recognized timing controls and advancing frames. Inconsistent VRR state, pending pushes and timeouts still block reset. HDMI VRR and simultaneous HDCP and VRR remain unsupported.
+
+Active HDCP signalling still blocks reset. If the remaining checks pass, the driver attempts to stop cursor and plane fetches while leaving the links and HDCP signalling intact. For example, `pipes=0x3 hdcp=0x2 planes_off=0x3` means plane shutdown was verified for A and B, with HDCP signalling on B. Matching masks do not prove DMA is idle or permit a manual rebind. Check `faulted`, GPU DMAR messages and whether interrupt counts keep rising.
 
 After `display shutdown verified`, look for `GPU close reset OK` and `faulted=0`. On failure, inspect the pipe and register values in `journalctl -k -b`. Leave the devices isolated.
 

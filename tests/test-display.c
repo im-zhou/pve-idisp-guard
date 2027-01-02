@@ -21,8 +21,11 @@ static u64 ktime_get_ns(void) { return now; }
 
 static u32 mmio[0xc8000 / 4], stuck, change, ignore, hold_live, writes;
 static bool late_mst, lose_vc;
+static u32 hold_vrr, drop_once, arms[PAIR_PIPES];
+static bool drift_after_frame;
 static u32 fbc_frame[PAIR_PIPES];
 static void *g = mmio;
+static bool planes_off(void *base, unsigned int i) { return !check_planes(base, i); }
 #define REG(r) mmio[(r) / 4]
 static u32 readl(void *addr)
 {
@@ -36,6 +39,8 @@ static u32 readl(void *addr)
 			REG(FUNC(i)) = change;
 		if (!(stuck & BIT(i)) && now / 100000 >= (1U << i) * (REG(FRAME(i)) + 1)) {
 			REG(FRAME(i))++;
+			if (drift_after_frame && i == 1)
+				REG(TP(0)) |= TP_MST;
 			if (hold_live & BIT(i))
 				continue;
 			REG(CURSOR(i) + 0x2c) = REG(CURSOR(i) + 4);
@@ -51,11 +56,27 @@ static void writel(u32 v, void *addr)
 	unsigned int r = ((u32 *)addr - mmio) * 4;
 	assert(r < sizeof(mmio));
 	writes++;
+	if (r == drop_once) {
+		drop_once = 0;
+		return;
+	}
 	if (r == ignore)
 		return;
 	for (unsigned int i = 0; i < PAIR_PIPES; i++) {
+		if (r == VRR_CTL(i)) {
+			assert((REG(r) & ENABLE) && v == (REG(r) & ~ENABLE));
+			assert(REG(TRANS_PUSH(i)) == ENABLE && (REG(VRR_STATUS(i)) & VRR_LIVE));
+			if (!(hold_vrr & BIT(i)))
+				REG(VRR_STATUS(i)) &= ~VRR_LIVE;
+		}
+		if (r == TRANS_PUSH(i))
+			assert(!v && !(REG(VRR_STATUS(i)) & VRR_LIVE));
+		if (r == CURSOR(i))
+			arms[i]++;
 		if (r == FBC)
 			fbc_frame[i] = REG(FRAME(i));
+		if ((r == FBC || r == CURSOR(i)) && (REG(FUNC(i)) & ENABLE))
+			assert(!(REG(VRR_CTL(i)) & ENABLE) && !(REG(VRR_STATUS(i)) & VRR_LIVE));
 		if (r == CURSOR(i) || r == PLANE(i,0))
 			assert(!(REG(FBC) & ENABLE) && REG(FRAME(i)) > fbc_frame[i]);
 		if (r == CONF(i)) {
@@ -84,6 +105,9 @@ static void reset(void)
 {
 	memset(mmio, 0, sizeof(mmio));
 	memset(fbc_frame, 0, sizeof(fbc_frame));
+	memset(arms, 0, sizeof(arms));
+	hold_vrr = drop_once = 0;
+	drift_after_frame = false;
 	REG(PAIR_PW) = 0xf;
 	REG(0x41000) = REG(FBC) = ENABLE;
 	writes = ignore = hold_live = 0;
@@ -155,8 +179,11 @@ static void test_sst_payload(void)
 	add(2, 2, 0);
 	REG(FUNC(0)) |= BIT(9);
 	assert(!pair_display_scan(g, &d));
-	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && !writes);
-	REG(FUNC(0)) &= ~BIT(9);
+	assert(pair_display_preflight(g, &d) == -EOPNOTSUPP && !writes);
+	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && planes_off(g, 0) && planes_off(g, 2));
+	assert(REG(FUNC(0)) == d.func[0] && REG(FUNC(2)) == d.func[2]);
+	tc1();
+	add(2, 2, 0);
 	assert(!pair_display_scan(g, &d) && !pair_display_blank(g, &d));
 
 	for (unsigned int mode = 3; mode <= 4; mode++) {
@@ -205,12 +232,116 @@ static void test_hdmi_payload(void)
 
 	dual_hdmi(0xb2030106, 0x88030500 | BIT(9));
 	assert(!pair_display_scan(g, &d));
-	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && !writes);
+	assert(pair_display_preflight(g, &d) == -EOPNOTSUPP && !writes);
+	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && planes_off(g, 0) && planes_off(g, 1));
+	assert(REG(FUNC(1)) == d.func[1] && REG(TP(1)) == ~0U);
 	dual_hdmi(0xb2030106, 0x88030500);
 	REG(TP(0)) |= TP_MST;
 	assert(!pair_display_scan(g, &d));
 	assert(pair_display_blank(g, &d) == -EOPNOTSUPP && !writes);
 	puts("display: TC3 + HDMI payload, transport guards and readback passed");
+}
+
+static void set_vrr(unsigned int i)
+{
+	REG(VRR_CTL(i)) = ENABLE | VRR_FIXED_BITS | 32;
+	REG(VRR_STATUS(i)) = VRR_LIVE | BIT(26);
+	REG(TRANS_PUSH(i)) = ENABLE;
+}
+
+static void test_vrr(void)
+{
+	struct pair_display d;
+
+	for (unsigned int mask = 1; mask < 4; mask++) {
+		reset();
+		add(0, 1, DP_SST);
+		add(1, 4, DP_SST);
+		for (unsigned int i = 0; i < 2; i++)
+			if (mask & BIT(i))
+				set_vrr(i);
+		assert(!pair_display_scan(g, &d) && !pair_display_preflight(g, &d) && !writes);
+		assert(!pair_display_blank(g, &d) && pair_display_quiet(g, REG(PAIR_PW), false));
+		for (unsigned int i = 0; i < 2; i++) {
+			assert(!REG(TRANS_PUSH(i)));
+			if (mask & BIT(i))
+				assert(REG(VRR_CTL(i)) == (VRR_FIXED_BITS | 32));
+		}
+	}
+	for (unsigned int n = 0; n < 13; n++) {
+		int err = -EOPNOTSUPP;
+
+		dual_hdmi(0xb2030106, 0x88030500);
+		set_vrr(0);
+		switch (n) {
+		case 0: REG(VRR_CTL(0)) |= BIT(27); break;
+		case 1: REG(VRR_STATUS(0)) = 0; break;
+		case 2: REG(TRANS_PUSH(0)) |= BIT(30); break;
+		case 3: set_vrr(1); break;
+		case 4: REG(FUNC(1)) |= HDCP_SIGNALLING; break;
+		case 5: REG(VRR_CTL(0)) &= ~ENABLE; err = -ESTALE; break;
+		case 6: REG(VRR_STATUS(0)) = ~0U; break;
+		case 7: drift_after_frame = true; break;
+		case 8: stuck = BIT(1); err = -ETIMEDOUT; break;
+		case 9: ignore = VRR_CTL(0); err = -EIO; break;
+		case 10: hold_vrr = 1; err = -ETIMEDOUT; break;
+		case 11: ignore = TRANS_PUSH(0); err = -EIO; break;
+		case 12: err = 0; break;
+		}
+		assert(!pair_display_scan(g, &d) && pair_display_blank(g, &d) == err);
+		if (n < 9)
+			assert(!writes);
+		if (err)
+			assert(REG(FBC) == ENABLE && !arms[0] && !arms[1] && REG(TRANS_PUSH(0)));
+		else
+			assert(!REG(CONF(0)) && !REG(CONF(1)));
+	}
+	puts("display: DP-SST VRR shutdown, unstable modes, timeout and readback passed");
+}
+
+static void test_plane_containment(void)
+{
+	struct pair_display d;
+
+	for (unsigned int n = 0; n < 13; n++) {
+		int err = -EOPNOTSUPP;
+
+		dual_hdmi(0xb2030106, 0x88030500 | (n < 8 ? HDCP_SIGNALLING : 0));
+		switch (n) {
+		case 0: REG(TP(0)) |= TP_MST; break;
+		case 1: REG(0x78204) = ENABLE; break;
+		case 2: REG(FUNC(0) + 4) = BIT(4); break;
+		case 3: drift_after_frame = true; break;
+		case 4: stuck = BIT(1); err = -ETIMEDOUT; break;
+		case 5: ignore = FBC; err = -EIO; break;
+		case 6: hold_live = BIT(1); break;
+		case 7: break;
+		case 8: ignore = AUD_PIN; err = -EIO; break;
+		case 9: ignore = PLANE(1, 0); err = -EBUSY; break;
+		case 10: drop_once = PLANE(1, 0); err = 0; break;
+		case 11: REG(AUD_CFG(1)) = ~0U; err = -EIO; break;
+		case 12: hold_live = BIT(1); REG(PLANE(1, 3) + 0x2c) = ~0U; err = -EIO; break;
+		}
+		assert(!pair_display_scan(g, &d) && pair_display_blank(g, &d) == err);
+		if (n < 5)
+			assert(!writes);
+		if (n < 6 || n == 11)
+			assert(!arms[0] && !arms[1]);
+		else {
+			assert(arms[0] == 1 && arms[1] == ((n == 6 || n == 9 || n == 10) ? 2U : 1U));
+			assert(planes_off(g, 0) && planes_off(g, 1) == (n != 6 && n != 9 && n != 12));
+		}
+		if (n < 8)
+			assert(REG(AUD_PIN) == 0x55 && !REG(AUD_CFG(0)) && !REG(AUD_CFG(1)));
+		if (err) {
+			assert(REG(TP(0)) & ENABLE);
+			for (unsigned int i = 0; i < 2; i++) {
+				assert(REG(CONF(i)) == RUNNING && REG(FUNC(i)) == d.func[i]);
+				assert(REG(BUF(d.func[i])) == ENABLE && REG(CLK(i)));
+			}
+		}
+	}
+	puts("display: plane-only containment, refusal and bounded per-pipe retry passed");
 }
 
 static void test_reset_gate(void)
@@ -241,6 +372,8 @@ int main(void)
 	test_reset_gate();
 	test_sst_payload();
 	test_hdmi_payload();
+	test_vrr();
+	test_plane_containment();
 	reset();
 	assert(!pair_display_scan(g, &d));
 	assert(pair_display_plan(&d) == PAIR_RESET_DARK);

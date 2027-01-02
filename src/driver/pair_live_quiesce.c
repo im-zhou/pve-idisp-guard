@@ -246,6 +246,16 @@ int pair_live_prepare(bool closing,bool real_reset,u32 native_freq)
 	if(plan<0){ret=plan;goto out;}
 	ret=pair_display_unchanged(t.gm,&display);if(ret)goto out;
 	if(plan==PAIR_RESET_BLANK){
+		/* Containment may still need plane writes on an unsupported
+		 * link. Verify both bus master clears before starting them.
+		 */
+		if (pci_read_config_dword(t.g, PCI_COMMAND, &value) ||
+		    (value & PCI_COMMAND_MASTER) ||
+		    pci_read_config_dword(t.h, PCI_COMMAND, &value) ||
+		    (value & PCI_COMMAND_MASTER)) {
+			ret = -EIO;
+			goto out;
+		}
 		ret=pair_display_blank(t.gm,&display);
 		if(ret){
 			pr_err("display shutdown failed pipes=%#x func=%08x/%08x/%08x/%08x rc=%d\n",

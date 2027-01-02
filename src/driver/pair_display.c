@@ -154,6 +154,16 @@ bool pair_display_quiet(void __iomem *g, u32 pw, bool retained_a)
 #define TP_STREAMS (7U << 16)
 #define FBC 0x43208
 #define AUD_CFG(i) (0x65000 + 0x100 * (i))
+#define HDCP_SIGNALLING BIT(9)
+#define VRR_CTL(i) (FUNC(i) + 0x20)
+#define VRR_STATUS(i) (FUNC(i) + 0x2c)
+#define VRR_LIVE BIT(27)
+#define TRANS_PUSH(i) (FUNC(i) + 0x670)
+#define VRR_FIXED_BITS (BIT(30) | BIT(29)) /* IGN_MAX_SHIFT, FLIP_LINE_EN */
+
+struct blank_state {
+	u32 hdcp, vrr, ctl[PAIR_PIPES];
+};
 
 /* Legacy DP-SST can leave VC_PAYLOAD set. Qualify the transport separately
  * from the DDI mode. Never perform an MST or 128b/132b ACT handshake here.
@@ -165,11 +175,12 @@ static bool normal_sst(u32 tp, u32 status)
 	       !(status & (TP_FEC_LIVE | TP_ACT_SENT | TP_MST_LIVE | TP_STREAMS));
 }
 
-static int check_link(void __iomem *g, unsigned int i, u32 f)
+static int check_link(void __iomem *g, unsigned int i, u32 f, struct blank_state *s)
 {
 	u32 port = PORT_ID(f), phy = port >= 4 ? port + 2 : port;
 	u32 clk = readl(g + CLK(i)), buf = readl(g + BUF(f));
-	u32 sync = readl(g + FUNC(i) + 4), vrr = readl(g + FUNC(i) + 0x20);
+	u32 sync = readl(g + FUNC(i) + 4), vrr = readl(g + VRR_CTL(i));
+	u32 status_vrr = readl(g + VRR_STATUS(i));
 	u32 psr = 0, tp = 0, status = 0, dss = 0x78000 + 0x200 * i;
 	u32 join = readl(g + dss), dsc = readl(g + dss + 4);
 
@@ -179,11 +190,25 @@ static int check_link(void __iomem *g, unsigned int i, u32 f)
 		tp = readl(g + TP(i));
 		status = readl(g + TP(i) + 4);
 	}
-	/* Windows can leave DP VC_PAYLOAD set in HDMI mode (0x88030500).
-	 * The scan already excluded MST and UHBR. Only DP-SST has a DP
-	 * transport to validate. Preserve bit 8 and check it on both paths.
+	if (f & HDCP_SIGNALLING)
+		s->hdcp |= BIT(i);
+	/* Only the display 13 DP-SST timing generator configuration. Reject
+	 * pending pushes, unknown control bits and in-flight mode changes.
 	 */
-	if ((f & BIT(9)) || (sync & BIT(4)) || ((vrr | psr) & ENABLE) ||
+	if (vrr & ENABLE) {
+		if (MODE(f) != DP_SST || (vrr & 0xffff0000U) != (ENABLE | VRR_FIXED_BITS) ||
+		    !(vrr & 0xffff) || status_vrr == ~0U || !(status_vrr & VRR_LIVE) ||
+		    readl(g + TRANS_PUSH(i)) != ENABLE)
+			return -EOPNOTSUPP;
+		s->vrr |= BIT(i);
+		s->ctl[i] = vrr;
+	} else if (status_vrr & VRR_LIVE) {
+		return -ESTALE;
+	}
+	/* Windows can leave VC_PAYLOAD set in HDMI mode (0x88030500).
+	 * Only DP-SST has a DP transport. Preserve bit 8 on both paths.
+	 */
+	if ((sync & BIT(4)) || (psr & ENABLE) ||
 	    (join & 0xe0300000U) || (dsc & 0x80008000U) ||
 	    (MODE(f) == DP_SST && !normal_sst(tp, status))) {
 		pr_err("pve_idisp_live: unsupported pipe=%c func=%08x sync=%08x vrr=%08x psr=%08x join=%08x dsc=%08x tp=%08x status=%08x\n",
@@ -198,12 +223,13 @@ static int check_link(void __iomem *g, unsigned int i, u32 f)
 	return 0;
 }
 
-int pair_display_preflight(void __iomem *g, const struct pair_display *d)
+static int inspect_links(void __iomem *g, const struct pair_display *d, struct blank_state *s)
 {
 	unsigned int i;
 	u32 pw = readl(g + PAIR_PW), vga = readl(g + 0x41000);
 	int ret;
 
+	*s = (struct blank_state){};
 	if (pw == ~0U || (pw & 5) != 5)
 		return -EHOSTDOWN;
 	if (vga == ~0U || !(vga & ENABLE) || readl(g + AUD_PIN) == ~0U ||
@@ -222,11 +248,79 @@ int pair_display_preflight(void __iomem *g, const struct pair_display *d)
 	if (ret)
 		return ret;
 	for_active(i, d) {
-		ret = check_link(g, i, d->func[i]);
+		ret = check_link(g, i, d->func[i], s);
 		if (ret)
 			return ret;
 	}
-	return 0;
+	return s->hdcp && s->vrr ? -EOPNOTSUPP : 0;
+}
+
+int pair_display_preflight(void __iomem *g, const struct pair_display *d)
+{
+	struct blank_state s;
+	int ret = inspect_links(g, d, &s);
+
+	if (ret)
+		return ret;
+	return s.hdcp ? -EOPNOTSUPP : 0;
+}
+
+static int verify_links(void __iomem *g, const struct pair_display *d,
+			const struct blank_state *expected)
+{
+	struct blank_state s;
+	int ret = inspect_links(g, d, &s);
+
+	if (ret)
+		return ret;
+	return memcmp(&s, expected, sizeof(s)) ? -ESTALE : 0;
+}
+
+/* ADL-P close only. Follow i915 intel_vrr_tg_disable. No new mode is
+ * being installed. Require fixed scanout to advance before touching FBC.
+ */
+static int stop_vrr(void __iomem *g, const struct pair_display *d, struct blank_state *s)
+{
+	unsigned int i;
+	int ret;
+
+	for_active(i, d) {
+		u32 ctl = s->ctl[i] & ~ENABLE;
+		u64 deadline;
+
+		if (!(s->vrr & BIT(i)))
+			continue;
+		ret = verify_links(g, d, s);
+		if (ret)
+			return ret;
+		writel(ctl, g + VRR_CTL(i));
+		deadline = ktime_get_ns() + 1000000000ULL;
+		for (;;) {
+			u32 status;
+
+			ret = pair_display_unchanged(g, d);
+			if (ret)
+				return ret;
+			if (readl(g + VRR_CTL(i)) != ctl)
+				return -EIO;
+			status = readl(g + VRR_STATUS(i));
+			if (status == ~0U)
+				return -EIO;
+			if (!(status & VRR_LIVE))
+				break;
+			if (ktime_get_ns() >= deadline)
+				return -ETIMEDOUT;
+			usleep_range(500, 1000);
+		}
+		if (readl(g + TRANS_PUSH(i)) != ENABLE)
+			return -ESTALE;
+		writel(0, g + TRANS_PUSH(i));
+		if (readl(g + TRANS_PUSH(i)))
+			return -EIO;
+		s->vrr &= ~BIT(i);
+		s->ctl[i] = 0;
+	}
+	return pair_display_frame(g, d);
 }
 
 static int wait_bits(void __iomem *g, u32 reg, u32 mask, u32 expected)
@@ -266,19 +360,72 @@ static void disable_planes(void __iomem *g, unsigned int i)
 	}
 }
 
-static bool planes_off(void __iomem *g, unsigned int i)
+static int check_planes(void __iomem *g, unsigned int i)
 {
+	u32 ctl = readl(g + CURSOR(i)), base = readl(g + CURSOR(i) + 4);
+	u32 live = readl(g + CURSOR(i) + 0x2c);
+	bool busy;
 	unsigned int n;
 
-	if ((readl(g + CURSOR(i)) & 0x27) || readl(g + CURSOR(i) + 4) ||
-	    (readl(g + CURSOR(i) + 0x2c) & 0xfffff000U))
-		return false;
-	for (n = 0; n < PLANES; n++)
-		if ((readl(g + PLANE(i, n)) & ENABLE) ||
-		    readl(g + PLANE(i, n) + 0x1c) ||
-		    (readl(g + PLANE(i, n) + 0x2c) & 0xfffff000U))
-			return false;
-	return true;
+	if (ctl == ~0U || base == ~0U || live == ~0U)
+		return -EIO;
+	busy = (ctl & 0x27) || base || (live & 0xfffff000U);
+	for (n = 0; n < PLANES; n++) {
+		ctl = readl(g + PLANE(i, n));
+		base = readl(g + PLANE(i, n) + 0x1c);
+		live = readl(g + PLANE(i, n) + 0x2c);
+		if (ctl == ~0U || base == ~0U || live == ~0U)
+			return -EIO;
+		if ((ctl & ENABLE) || base || (live & 0xfffff000U))
+			busy = true;
+	}
+	return busy ? -EBUSY : 0;
+}
+
+/* A plane update can miss a latch. Retry the unconfirmed pipes once,
+ * only after fresh frames, route checks and an FBC readback. A verified
+ * plane mask says nothing about outstanding DMA or the other engines.
+ */
+static int stop_planes(void __iomem *g, const struct pair_display *d,
+		       const struct blank_state *s, u32 *off)
+{
+	unsigned int attempt, i;
+	int ret;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = verify_links(g, d, s);
+		if (ret)
+			return ret;
+		if (readl(g + FBC) & ENABLE)
+			return -EIO;
+		for_active(i, d)
+			if (!(*off & BIT(i)))
+				disable_planes(g, i);
+		*off = 0;
+		/* Allow a complete frame after latch, including the two
+		 * vblanks required by the ELD disable sequence.
+		 */
+		for (i = 0; i < 2; i++) {
+			ret = pair_display_frame(g, d);
+			if (ret)
+				return ret;
+		}
+		ret = verify_links(g, d, s);
+		if (ret)
+			return ret;
+		if (readl(g + FBC) & ENABLE)
+			return -EIO;
+		for_active(i, d) {
+			ret = check_planes(g, i);
+			if (ret && ret != -EBUSY)
+				return ret;
+			if (!ret)
+				*off |= BIT(i);
+		}
+		if (*off == d->active)
+			return 0;
+	}
+	return -EBUSY;
 }
 
 static int disable_link(void __iomem *g, unsigned int i, u32 f)
@@ -330,16 +477,25 @@ static int disable_link(void __iomem *g, unsigned int i, u32 f)
 int pair_display_blank(void __iomem *g, const struct pair_display *d)
 {
 	struct pair_display after;
-	u32 eld = 0, cfg, fbc;
+	struct blank_state s;
+	u32 eld = 0, cfg, fbc, off = 0;
 	unsigned int i;
-	int ret;
+	int ret, refused = 0;
 
 	if (pair_display_plan(d) != PAIR_RESET_BLANK)
 		return -EINVAL;
-	ret = pair_display_preflight(g, d);
+	ret = inspect_links(g, d, &s);
 	if (ret)
 		return ret;
 	ret = pair_display_frame(g, d);
+	if (ret)
+		return ret;
+	if (s.vrr) {
+		ret = stop_vrr(g, d, &s);
+		if (ret)
+			return ret;
+	}
+	ret = verify_links(g, d, &s);
 	if (ret)
 		return ret;
 
@@ -356,6 +512,17 @@ int pair_display_blank(void __iomem *g, const struct pair_display *d)
 		ret = pair_display_frame(g, d);
 		if (ret)
 			return ret;
+		ret = verify_links(g, d, &s);
+		if (ret)
+			return ret;
+	}
+	/* HDCP signalling is never disabled here. If every other check
+	 * passed, stop only scanout, leaving audio, pipes and links alone.
+	 * No containment result may authorize a reset or native rebind.
+	 */
+	if (s.hdcp) {
+		refused = -EOPNOTSUPP;
+		goto planes;
 	}
 	for_active(i, d) {
 		eld |= ELD(i);
@@ -367,30 +534,38 @@ int pair_display_blank(void __iomem *g, const struct pair_display *d)
 			cfg |= BIT(29);
 		writel(cfg, g + AUD_CFG(i));
 	}
-	writel(readl(g + AUD_PIN) & ~eld, g + AUD_PIN);
-	if ((readl(g + AUD_PIN) & eld) || (readl(g + FBC) & ENABLE))
+	cfg = readl(g + AUD_PIN);
+	if (cfg == ~0U)
 		return -EIO;
-	for_active(i, d)
-		disable_planes(g, i);
-	/* One complete frame after latching, also meeting the audio ELD
-	 * two-vblank delay. Wait for every rate, not just the fastest pipe.
-	 */
-	for (i = 0; i < 2; i++) {
-		ret = pair_display_frame(g, d);
-		if (ret)
-			return ret;
+	writel(cfg & ~eld, g + AUD_PIN);
+	cfg = readl(g + AUD_PIN);
+	if (cfg == ~0U)
+		return -EIO;
+	if (cfg & eld)
+		refused = -EIO;
+planes:
+	ret = stop_planes(g, d, &s, &off);
+	if (refused || ret) {
+		pr_err("pve_idisp_live: pipes=%#x hdcp=%#x planes_off=%#x refused=%d plane_rc=%d DMA idle unverified\n",
+		       d->active, s.hdcp, off, refused, ret);
+		return refused ? refused : ret;
 	}
-	writel(readl(g + AUD_PIN) & ~(eld << 2), g + AUD_PIN);
+	cfg = readl(g + AUD_PIN);
+	if (cfg & eld)
+		return -EIO;
+	writel(cfg & ~(eld << 2), g + AUD_PIN);
 	if (readl(g + AUD_PIN) & (eld | (eld << 2)))
 		return -EIO;
-	ret = pair_display_preflight(g, d);
+	ret = verify_links(g, d, &s);
 	if (ret)
 		return ret;
-	for_active(i, d)
-		if (!planes_off(g, i)) {
+	for_active(i, d) {
+		ret = check_planes(g, i);
+		if (ret) {
 			pr_err("pve_idisp_live: scanout still active pipe=%c\n", 'A' + i);
-			return -EBUSY;
+			return ret;
 		}
+	}
 	for_active(i, d)
 		writel(d->conf[i] & ~ENABLE, g + CONF(i));
 	for_active(i, d) {

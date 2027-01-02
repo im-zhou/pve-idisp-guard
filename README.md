@@ -8,6 +8,8 @@ Targets Alder Lake-P `8086:46a6` + `8086:51c8` with DKMS. Use independent HDMI o
 
 ## Validation
 
+**0.8.1** adds VRR shutdown for supported DP-SST links, one retry for unconfirmed plane updates and additional fault containment. These changes passed [offline replay](tests/test-display.c). They cannot guarantee that DMA stops if the display hardware hangs. The hardware results below cover earlier versions.
+
 **0.8.0** passed isolated DKMS builds against both sets of PVE headers. On each host, diskless QEMU instances exited normally without a restart, cold-started once on `system_reset` and locked recovery on a simulated start failure. These tests used a stand-in for the PVE start command and left passthrough devices in place.
 
 | PVE | Kernel | pve-qemu-kvm | Hardware checks |
