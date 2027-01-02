@@ -30,6 +30,7 @@ check runtime --config /fixture/guest.conf snapshot '/fixture/path with space'
 check hook /fixture/guest.conf 9001 post-pci-prepare
 check admin dkms-install '/fixture/source path'
 check admin dkms-status
+check admin hardware-check
 check admin dkms-remove 0.4.0-rc4
 check admin driver-update
 check admin driver-update --check
@@ -60,7 +61,7 @@ rc=0; build/idisp-daemon > "$dir/out" 2> "$dir/error" || rc=$?
 grep -F 'driver-update [--force] [--check]' "$dir/idisp-ctl.help" >/dev/null
 grep -F '/opt/pve-idisp-guard/config/<VMID>.conf' "$dir/idisp-ctl.help" >/dev/null
 build/idisp-ctl | cmp - "$dir/idisp-ctl.help"
-for action in dkms-install dkms-status dkms-remove driver-update; do
+for action in hardware-check dkms-install dkms-status dkms-remove driver-update; do
     build/idisp-ctl help "$action" > "$dir/driver"
     if grep -E 'CONFIG|VMID' "$dir/driver"; then exit 1; fi
     build/idisp-ctl "$action" --help | cmp - "$dir/driver"
@@ -158,10 +159,11 @@ mkdir -p "$IDISP_HOME/src/pve-idisp-guard-1.2.3"
 [[ $(suggest driver-update --c) == --check && $(suggest activate 102 --) == --replace-hook ]]
 [[ $(suggest unlock "$dir/102.conf" --) == --reset-budget ]]
 [[ -z $(suggest hook '') && -z $(suggest status 102 '') ]]
-build/idisp-ctl help | awk '$2 == "CONFIG" || $1 ~ /^(dkms-|driver-update)/ { print $1 }' | sort > "$IDISP_HOME/actions"
+[[ $(suggest hard) == hardware-check && $(suggest hardware-check --) == --help && -z $(suggest hardware-check 10) ]]
+build/idisp-ctl help | awk '$2 == "CONFIG" || $1 ~ /^(hardware-check|dkms-|driver-update)/ { print $1 }' | sort > "$IDISP_HOME/actions"
 suggest help '' | sort | cmp - "$IDISP_HOME/actions"
 # Driver operations must reject extra positional arguments before reading any VM files.
-for args in 'dkms-install 102 .' 'dkms-status 102' 'dkms-remove 102 1.2.3' \
+for args in 'hardware-check 102' 'dkms-install 102 .' 'dkms-status 102' 'dkms-remove 102 1.2.3' \
             'driver-update 102' 'driver-update 102 --check' 'driver-update --bad' \
             'driver-update --force 102' 'driver-update --force --force' 'driver-update --check --check'; do
     reject 'usage: idisp-ctl' $args

@@ -101,7 +101,7 @@ struct admin_action {
 
 static const struct admin_action actions[] = {
     {VM_CONFIG,     "status",        "CONFIG",                 "Show service and recovery state."},
-    {VM_CONFIG,     "check",         "CONFIG",                 "Check kernel and hardware compatibility."},
+    {VM_CONFIG,     "check",         "CONFIG",                 "Check kernel, driver selection and PCI profile."},
     {VM_CONFIG,     "prepare",       "CONFIG",                 "Prepare boot state with the VM stopped."},
     {VM_CONFIG,     "activate",      "CONFIG [--replace-hook]", "Set up passthrough, QEMU and the VM hook."},
     {VM_CONFIG,     "re-enroll",     "CONFIG",                 "Review changes and update the VM baseline."},
@@ -109,6 +109,7 @@ static const struct admin_action actions[] = {
     {VM_CONFIG,     "disable",       "CONFIG",                 "Stop and disable the recovery service."},
     {VM_CONFIG,     "inhibit",       "CONFIG",                 "Suspend recovery until unlocked."},
     {VM_CONFIG,     "unlock",        "CONFIG [--reset-budget]", "Unlock recovery. Keep the budget by default."},
+    {HOST_NONE,     "hardware-check","",                        "Check native host hardware before DKMS or VM setup."},
     {HOST_REQUIRED, "dkms-install",  "SOURCE_ROOT",            "Install or upgrade the host driver from source."},
     {HOST_NONE,     "dkms-status",   "",                       "Show installed, selected and loaded drivers."},
     {HOST_REQUIRED, "dkms-remove",   "VERSION",                "Remove from all kernels and delete source."},
@@ -139,6 +140,9 @@ static void show_help(FILE *out, const struct admin_action *action)
               "A VMID selects /opt/pve-idisp-guard/config/<VMID>.conf and must match\n"
               "the VMID inside. Both activate and enable require this default path.\n"
               "Stop the VM before prepare, activate or re-enroll.\n", out);
+    if (action && !strcmp(action->name, "hardware-check"))
+        fputs("Stop guests using the pair and light an external display. No reset or driver changes.\n"
+              "A pass covers host preflight only. Verify display routing and guest resets separately.\n", out);
     if (!action || !strcmp(action->name, "driver-update"))
         fputs("Before driver-update, stop guests using the pair and wait for recovery to be idle.\n"
               "--force recaptures native state and reloads an idle driver. --check only runs preflight.\n", out);

@@ -34,12 +34,12 @@ Run as root from the source root on the host. Stop on error. Skip `dkms-install`
 ```bash
 apt install --no-install-recommends "proxmox-headers-$(uname -r)" build-essential gcc-14 libjson-c-dev libelf-dev libssl-dev pahole jq dkms kmod psmisc zstd xz-utils gzip
 make install CC=gcc-14
+idisp-ctl hardware-check
 idisp-ctl dkms-install .
 idisp-ctl dkms-status
-idisp-ctl codec 0000:00:1f.3
 ```
 
-Check for `installed` on the running kernel and codec ID `0x8086281c` at HDA address 2.
+Check for `installed` on the running kernel. [Host preflight](../README.md#check-a-host-before-enrollment) checks the enabled connectors but cannot verify pipe routing. To repeat just the codec query, run `idisp-ctl codec 0000:00:1f.3` and look for `0x8086281c` at address 2 on any ALSA card number.
 
 ### Enroll a VM
 

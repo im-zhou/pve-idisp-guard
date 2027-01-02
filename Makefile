@@ -25,7 +25,9 @@ build/idisp-ctl-test: tests/test-cli.sh
 build/idisp-ctl-test: override CPPFLAGS += -DIDISP_FUNCTIONS_PATH='"$(CURDIR)/tests/test-cli.sh"'
 build/idisp-ctl-test build/idisp-daemon-test build/test-policy: override CPPFLAGS += -DIDISP_TESTING
 build/test-policy: tests/test-policy.c $(USER)/policy.c
-build/test-display: tests/test-display.c src/driver/pair_display.c src/driver/pair_display.h | build
+build/test-codec: tests/test-codec.c src/driver/pair_codec.h
+build/test-display: tests/test-display.c src/driver/pair_display.c src/driver/pair_display.h
+build/test-codec build/test-display: | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $< $(LDFLAGS) -o $@
 build/qmp-fixture: tests/qmp-fixture.c
 build:
@@ -34,12 +36,14 @@ export TMPDIR := $(CURDIR)/build
 $(PROGRAMS): $(USER)/common.c $(USER)/guard.h
 $(PROGRAMS) build/qmp-fixture: | build
 	$(CC) $(CPPFLAGS) $(JSON_C_CFLAGS) $(CFLAGS) $(WARNINGS) -I$(USER) -ffunction-sections $(filter %.c,$^) $(LDFLAGS) -Wl,--gc-sections $(JSON_C_LIBS) -o $@
-check: userspace build/test-display build/test-policy build/idisp-ctl-test
+check: userspace build/test-codec build/test-display build/test-policy build/idisp-ctl-test
+	./build/test-codec
 	./build/test-display
 	./build/test-policy
 	@for script in runtime/*.sh scripts/*.sh tests/*.sh packaging/*.bash packaging/dkms.conf.in; do bash -n "$$script" || exit 1; done
 	@test -z "$$(find . -path './.git' -prune -o -path './build' -prune -o -name '*.py' -print -quit)" || { echo 'Unexpected Python source' >&2; exit 1; }
 	bash tests/test-runtime.sh
+	bash tests/test-hardware.sh
 	bash tests/test-vm-config.sh
 	bash tests/test-cli.sh
 	bash tests/test-state.sh

@@ -18,7 +18,7 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_modeset_lock.h>
-#include <sound/hdaudio.h>
+#include "pair_codec.h"
 #include "pair_display.h"
 #include "pair_native_snapshot.h"
 #define SNAPSHOTS 3
@@ -69,7 +69,6 @@ static int run(unsigned int confirm)
 {
 	struct pci_dev *g=NULL,*h=NULL;
 	struct device *codecdev=NULL;
-	struct hdac_device *codec;
 	struct drm_file *df;
 	struct file *file=NULL;
 	struct drm_device *drm=NULL;
@@ -101,15 +100,12 @@ static int run(unsigned int confirm)
 	if(!pci_dev_trylock(g)){ret=-EBUSY;goto out;}gl=true;
 	if(!pci_dev_trylock(h)){ret=-EBUSY;goto out;}hl=true;
 	if(!native(g,h)){ret=-ENODEV;goto out;}
-	codecdev=bus_find_device_by_name(&snd_hda_bus_type,NULL,"hdaudioC0D2");
+	codecdev=bus_find_device(&snd_hda_bus_type,NULL,&h->dev,pair_match_display_codec);
 	if(!codecdev)goto out;
-	codec=dev_to_hdac_dev(codecdev);
-	if(codec->addr!=2 || codec->vendor_id!=0x8086281c || !codec->bus ||
-	   codec->bus->dev!=&h->dev){ret=-ENODEV;goto out;}
 	/* Native PM owns all power programming. Our only MMIO operation is readl. */
 	ret=pm_runtime_resume_and_get(&g->dev);if(ret<0)goto out;gp=true;gpu_resumed=true;
 	ret=pm_runtime_resume_and_get(codecdev);if(ret<0)goto out;cp=true;codec_resumed=true;
-	audio_power_during=READ_ONCE(codec->bus->display_power_status);
+	audio_power_during=READ_ONCE(dev_to_hdac_dev(codecdev)->bus->display_power_status);
 	if(!mutex_trylock(&drm->mode_config.mutex)){ret=-EBUSY;goto out;}
 	config=true;mode_config_locked=true;
 	/* All acquisitions are nonblocking, with no ww acquire context and no

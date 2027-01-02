@@ -11,6 +11,8 @@ valid_vmid() { [[ $1 =~ ^[1-9][0-9]{2,5}$ ]]; }
 # The host owns one fixed PCI pair and one module selection per boot.
 load_driver() {
     PROFILE=adlp-46a6-51c8 GPU_BDF=0000:00:02.0 HDA_BDF=0000:00:1f.3
+    GPU_ID=8086:46a6 HDA_ID=8086:51c8
+    HDA_GROUP=$'0000:00:1f.0\n0000:00:1f.3\n0000:00:1f.4\n0000:00:1f.5'
     AUX=(0000:00:1f.4 0000:00:1f.5)
     DEVICES=("$GPU_BDF" "$HDA_BDF" "${AUX[@]}")
     NATIVE=(i915 snd_hda_intel i801_smbus intel-spi)
@@ -357,9 +359,11 @@ cache_dkms_module() (
 owner() { local p=/sys/bus/pci/devices/$1/driver; if [[ -L $p ]]; then basename "$(readlink -f "$p")"; else printf 'none\n'; fi; }
 stopped() { [[ $("$CTL" identity "$PID_FILE") == '0 0' ]] || fail 'VM process is still present'; }
 kernel_ok() {
-    [[ $RUNNING_KERNEL =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$ && $(uname -r) == "$RUNNING_KERNEL" ]] ||
-        fail 'invalid or changed PVE kernel release'
-    local taint; taint=$(cat /proc/sys/kernel/tainted)
+    if [[ ! $RUNNING_KERNEL =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$ || $(uname -r) != "$RUNNING_KERNEL" ]]; then
+        fail 'invalid or changed PVE kernel release'; return 1
+    fi
+    local taint; taint=$(cat /proc/sys/kernel/tainted) || return 1
+    [[ $taint =~ ^[0-9]+$ ]] || return 1
     (( (taint & 128) == 0 )) || fail 'kernel Oops detected; device operations refused'
 }
 artifact_ok() {
@@ -367,17 +371,98 @@ artifact_ok() {
     [[ $(modinfo -F vermagic "$MODULE_FILE") == "$RUNNING_KERNEL "* ]] || fail 'module vermagic differs'
     modinfo -p "$MODULE_FILE" | grep '^snapshot_sample:' >/dev/null || fail 'single-module snapshot interface required'
 }
+pci_id() {
+    local path=/sys/bus/pci/devices/$1 vendor device
+    read -r vendor < "$path/vendor" && read -r device < "$path/device" || return 1
+    [[ $vendor =~ ^0x[0-9a-f]{4}$ && $device =~ ^0x[0-9a-f]{4}$ ]] || return 1
+    printf '%s:%s\n' "${vendor#0x}" "${device#0x}"
+}
+hda_group() {
+    find -L /sys/bus/pci/devices/"$HDA_BDF"/iommu_group/devices -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort
+}
 profile_ok() {
-    [[ $(cat /sys/bus/pci/devices/"$GPU_BDF"/vendor) == 0x8086 && $(cat /sys/bus/pci/devices/"$GPU_BDF"/device) == 0x46a6 ]] || fail 'GPU PCI ID differs'
-    [[ $(cat /sys/bus/pci/devices/"$HDA_BDF"/vendor) == 0x8086 && $(cat /sys/bus/pci/devices/"$HDA_BDF"/device) == 0x51c8 ]] || fail 'HDA PCI ID differs'
+    [[ $(pci_id "$GPU_BDF") == "$GPU_ID" ]] || { fail 'GPU PCI ID differs'; return 1; }
+    [[ $(pci_id "$HDA_BDF") == "$HDA_ID" ]] || { fail 'HDA PCI ID differs'; return 1; }
     local group
-    group=$(find -L /sys/bus/pci/devices/"$HDA_BDF"/iommu_group/devices -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
-    [[ $group == $'0000:00:1f.0\n0000:00:1f.3\n0000:00:1f.4\n0000:00:1f.5' ]] || fail 'unexpected HDA IOMMU group'
+    group=$(hda_group) || return 1
+    [[ $group == "$HDA_GROUP" ]] || fail 'unexpected HDA IOMMU group'
 }
 native_owners() {
     local i
     for i in "${!DEVICES[@]}"; do [[ $(owner "${DEVICES[i]}") == "${NATIVE[i]}" ]] || return 1; done
 }
+# Host preflight runs before enrollment, with no module, lock files or VM config.
+hardware_check() (
+    local pci=/sys/bus/pci/devices failures=0 native=1 gpu hda group i driver methods
+    local response detail render connector name state active=0
+    report() {
+        printf '%-4s %s\n' "$1" "$2"
+        if [[ $1 == FAIL ]]; then (( ++failures )); fi
+    }
+    expect() {
+        if [[ $2 == "$3" ]]; then report PASS "$1 $2"
+        else report FAIL "$1 ${2:-missing} (expected $3)"; fi
+    }
+    printf 'Profile %s\n' "$PROFILE"
+    if kernel_ok; then report PASS "Kernel $RUNNING_KERNEL"
+    else report FAIL "Kernel $RUNNING_KERNEL (requires a healthy PVE kernel)"; native=0; fi
+    gpu=$(pci_id "$GPU_BDF" 2>/dev/null) || gpu=
+    hda=$(pci_id "$HDA_BDF" 2>/dev/null) || hda=
+    expect "GPU $GPU_BDF" "$gpu" "$GPU_ID"
+    expect "HDA $HDA_BDF" "$hda" "$HDA_ID"
+    group=$(hda_group 2>/dev/null) || group=
+    expect 'HDA IOMMU group' "${group//$'\n'/ }" "${HDA_GROUP//$'\n'/ }"
+    for i in "${!DEVICES[@]}"; do
+        driver=$(owner "${DEVICES[i]}") || driver=unknown
+        expect "Driver ${DEVICES[i]}" "$driver" "${NATIVE[i]}"
+        [[ $driver == "${NATIVE[i]}" ]] || native=0
+    done
+
+    if methods=$(cat "$pci/$GPU_BDF/reset_method" 2>/dev/null) && [[ -n $methods ]]; then
+        report PASS "GPU reset methods $methods"
+    else
+        report FAIL 'GPU needs an enabled PCI reset method'
+    fi
+    # Linux omits reset_method for controllers without function reset support.
+    if [[ ! -d $pci/$HDA_BDF ]]; then
+        report SKIP 'HDA reset methods (device missing)'
+    elif [[ ! -e $pci/$HDA_BDF/reset_method && ! -e $pci/$HDA_BDF/reset ]]; then
+        report PASS 'HDA has no PCI reset method'
+    elif methods=$(cat "$pci/$HDA_BDF/reset_method" 2>/dev/null); then
+        if [[ -n $methods ]]; then report FAIL "HDA reset methods $methods (expected none)"
+        else report PASS 'HDA has no enabled PCI reset method'; fi
+    else
+        report FAIL 'Cannot determine HDA reset methods'
+    fi
+
+    if [[ $gpu != "$GPU_ID" || $hda != "$HDA_ID" || $native != 1 ]]; then
+        report SKIP 'Codec and displays require a healthy kernel and matching devices on native drivers'
+    else
+        if response=$(codec) && detail=$(jq -er '.[0] | .device + " " + .vendor_response' <<< "$response"); then
+            report PASS "Display codec D2 $detail"
+        else
+            report FAIL "Display codec D2 ${response:-unavailable} (expected 0x8086281c)"
+        fi
+        if render=$(snapshot_render 2>/dev/null); then report PASS "Render node $render"
+        else report FAIL 'Native GPU render node missing'; fi
+        for connector in "$pci/$GPU_BDF"/drm/card[0-9]*/card*-*; do
+            [[ -d $connector ]] || continue
+            name=${connector##*/}
+            if ! state=$(cat "$connector/enabled" 2>/dev/null); then
+                report FAIL "Cannot read $name/enabled"
+            elif [[ $state == enabled ]]; then
+                (( ++active ))
+                if [[ $name =~ ^card[0-9]+-(HDMI-A|DP)-[0-9]+$ ]]; then report PASS "Enabled $name"
+                else report FAIL "Enabled $name (expected independent HDMI or DP)"; fi
+            elif [[ $state != disabled ]]; then
+                report FAIL "Unknown $name/enabled state"
+            fi
+        done
+        if (( !active )); then report FAIL 'Light an external display for the initial snapshot'; fi
+    fi
+    printf 'Host preflight failures: %d. Pipe routing, link features and guest resets still require verification.\n' "$failures"
+    (( failures == 0 ))
+)
 # Compare active PVE keys independent of order. Keep snapshot sections opaque.
 vm_config_matches() {
     local old=$1 new=$2 policy=$3
@@ -1203,6 +1288,11 @@ driver_main() (
 admin_main() (
     require_root
     case ${1:-} in
+        hardware-check)
+            [[ $# == 1 ]] || { fail 'usage: idisp-ctl hardware-check'; return 2; }
+            load_driver
+            hardware_check
+            return ;;
         dkms-install|dkms-status|dkms-remove|driver-update) driver_main "$@"; return ;;
     esac
     [[ $# -ge 2 ]] || { echo 'usage: idisp-ctl ACTION CONFIG [ARG]' >&2; exit 2; }

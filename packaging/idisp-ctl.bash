@@ -2,7 +2,7 @@
 # Bash completion for the public management commands.
 _idisp_ctl() {
     local cur=${COMP_WORDS[COMP_CWORD]} action=${COMP_WORDS[1]}
-    local actions='status check prepare activate re-enroll enable disable inhibit unlock dkms-install dkms-status dkms-remove driver-update'
+    local actions='status check prepare activate re-enroll enable disable inhibit unlock hardware-check dkms-install dkms-status dkms-remove driver-update'
     local config_dir=/opt/pve-idisp-guard/config file id options
     COMPREPLY=()
     if (( COMP_CWORD == 1 )); then
@@ -21,7 +21,7 @@ _idisp_ctl() {
             *) return 0 ;;
         esac
         mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
-    elif [[ $action == dkms-* ]]; then
+    elif [[ $action == dkms-* || $action == hardware-check ]]; then
         (( COMP_CWORD == 2 )) || return 0
         options='-h --help'
         if [[ $cur == -* ]]; then

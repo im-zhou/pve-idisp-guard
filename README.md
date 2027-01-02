@@ -6,6 +6,23 @@ Keeps HDMI/DP audio working across Windows VM resets on Proxmox VE. The driver r
 
 The driver installs through DKMS and supports independent HDMI and DP-SST outputs. A single DP-SST link on pipe A / DDI A can stay lit during reset. Other supported routes may briefly blank at VM exit. [Display limits](docs/first-install.md#displays)
 
+## CPU compatibility
+
+| Evidence | Intel Core processors |
+| --- | --- |
+| Tested with Windows 11 passthrough | **i5-12600H** on the two systems below |
+| Theoretical compatibility only | i5-12500H, i7-12700H, i9-12900H, i9-12900HK and i7-1260P. These are candidates for testing with the same device pair |
+
+The driver checks the hardware on the host. CPU names and the Iris Xe label alone cannot establish compatibility. For example, [Intel lists different GPU IDs for the i7-12700H and i9-13900H](https://www.intel.com/content/www/us/en/products/compare.html?productIds=232135,132228). The i9-13900H GPU (`8086:a7a0`) falls outside the current profile.
+
+### Check a host before enrollment
+
+After `make install`, run `idisp-ctl hardware-check` as root. No VM configuration or DKMS module is required. Stop guests using the pair, restore native drivers and light an external display first. The command queries the codec and reads host state without resetting devices or changing driver bindings.
+
+- The profile requires GPU `8086:46a6` at `00:02.0`, HDA `8086:51c8` at `00:1f.3` and display codec `0x8086281c` at address 2 on that controller. **As of 0.8.2, any ALSA card number works.**
+- The report covers the kernel, PCI IDs, HDA IOMMU group, native drivers, PCI reset methods, codec, render node and enabled DRM connectors. A nonzero exit means a prerequisite failed. Resolve `FAIL` entries and rerun to check skipped items.
+- A pass covers the current host setup only. `prepare` samples live hardware. The driver checks the actual display route again at reset. Verify guest restarts and audio on each new system. See [installation and display limits](docs/first-install.md#displays).
+
 ## Tested systems
 
 Both systems used an Intel Core i5-12600H (Alder Lake-P) and passed the Iris Xe GPU (`8086:46a6`) and HDA controller (`8086:51c8`) through to Windows 11. Both reported HDMI/DP audio codec `0x8086281c` at address 2.

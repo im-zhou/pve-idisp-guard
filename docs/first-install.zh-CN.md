@@ -34,12 +34,12 @@ HDCP 信令活动时仍拒绝复位。若其余检查通过，驱动仅尝试停
 ```bash
 apt install --no-install-recommends "proxmox-headers-$(uname -r)" build-essential gcc-14 libjson-c-dev libelf-dev libssl-dev pahole jq dkms kmod psmisc zstd xz-utils gzip
 make install CC=gcc-14
+idisp-ctl hardware-check
 idisp-ctl dkms-install .
 idisp-ctl dkms-status
-idisp-ctl codec 0000:00:1f.3
 ```
 
-确认当前内核显示 `installed`，HDA 地址 2 的显示音频编解码器返回 `0x8086281c`。
+确认当前内核显示 `installed`。[宿主机预检](../README.zh-CN.md#接入前检查宿主机)检查已启用的接口，无法确认管线路由。如需单独复查，运行 `idisp-ctl codec 0000:00:1f.3`，确认该控制器地址 2 的显示音频编解码器返回 `0x8086281c`，声卡编号不限。
 
 ### 接入虚拟机
 
