@@ -1289,7 +1289,7 @@ admin_main() (
     require_root
     case ${1:-} in
         hardware-check)
-            [[ $# == 1 ]] || { fail 'usage: idisp-ctl hardware-check'; return 2; }
+            [[ $# == 1 ]] || { echo 'idisp: usage: idisp-ctl hardware-check' >&2; return 2; }
             load_driver
             hardware_check
             return ;;

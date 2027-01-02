@@ -109,7 +109,7 @@ static const struct admin_action actions[] = {
     {VM_CONFIG,     "disable",       "CONFIG",                 "Stop and disable the recovery service."},
     {VM_CONFIG,     "inhibit",       "CONFIG",                 "Suspend recovery until unlocked."},
     {VM_CONFIG,     "unlock",        "CONFIG [--reset-budget]", "Unlock recovery. Keep the budget by default."},
-    {HOST_NONE,     "hardware-check","",                        "Check native host hardware before DKMS or VM setup."},
+    {HOST_NONE,     "hardware-check", "",                      "Check native host hardware before DKMS or VM setup."},
     {HOST_REQUIRED, "dkms-install",  "SOURCE_ROOT",            "Install or upgrade the host driver from source."},
     {HOST_NONE,     "dkms-status",   "",                       "Show installed, selected and loaded drivers."},
     {HOST_REQUIRED, "dkms-remove",   "VERSION",                "Remove from all kernels and delete source."},
@@ -141,13 +141,30 @@ static void show_help(FILE *out, const struct admin_action *action)
               "the VMID inside. Both activate and enable require this default path.\n"
               "Stop the VM before prepare, activate or re-enroll.\n", out);
     if (action && !strcmp(action->name, "hardware-check"))
-        fputs("Stop guests using the pair and light an external display. No reset or driver changes.\n"
-              "A pass covers host preflight only. Verify display routing and guest resets separately.\n", out);
+        fputs("\nRun as root with no arguments. Stop guests using the pair, confirm native\n"
+              "driver ownership and turn on an external display. No DKMS module or VM\n"
+              "configuration is required. The check never resets or rebinds devices.\n"
+              "\nChecks\n"
+              "  PVE kernel, GPU and HDA PCI IDs, HDA IOMMU group and native drivers\n"
+              "  PCI reset methods, display codec at address 2, GPU render node and\n"
+              "  enabled DRM connectors\n"
+              "\nResults\n"
+              "  PASS   The host meets this prerequisite.\n"
+              "  FAIL   Resolve the reported issue and rerun the check.\n"
+              "  SKIP   A failed prerequisite prevented this check.\n"
+              "\nExit status\n"
+              "  0  Host preflight passed. Verify display routing and guest resets separately.\n"
+              "  1  One or more checks failed.\n"
+              "  2  Invalid arguments or missing root privileges.\n"
+              "\nHelp\n"
+              "  idisp-ctl hardware-check -h | --help\n"
+              "  idisp-ctl help hardware-check\n", out);
     if (!action || !strcmp(action->name, "driver-update"))
         fputs("Before driver-update, stop guests using the pair and wait for recovery to be idle.\n"
               "--force recaptures native state and reloads an idle driver. --check only runs preflight.\n", out);
     if (!action)
         fputs("\nExamples\n"
+              "  idisp-ctl hardware-check\n"
               "  idisp-ctl status 102\n"
               "  idisp-ctl status /opt/pve-idisp-guard/config/102.conf\n"
               "  idisp-ctl dkms-install .\n"

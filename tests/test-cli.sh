@@ -67,6 +67,13 @@ for action in hardware-check dkms-install dkms-status dkms-remove driver-update;
     build/idisp-ctl "$action" --help | cmp - "$dir/driver"
 done
 build/idisp-ctl help dkms-status | grep -Fxq 'Usage: idisp-ctl dkms-status'
+grep -Fxq '  idisp-ctl hardware-check' "$dir/idisp-ctl.help"
+build/idisp-ctl help hardware-check > "$dir/hardware"
+grep -Fxq 'Usage: idisp-ctl hardware-check' "$dir/hardware"
+for item in 'PCI reset methods' 'display codec' 'PASS' 'FAIL' 'SKIP' 'Exit status'; do
+    grep -Fq "$item" "$dir/hardware"
+done
+build/idisp-ctl hardware-check -h | cmp - "$dir/hardware"
 build/idisp-ctl help unlock > "$dir/unlock"
 grep -F 'unlock CONFIG [--reset-budget]' "$dir/unlock" >/dev/null
 build/idisp-ctl unlock -h | cmp - "$dir/unlock"
@@ -118,6 +125,7 @@ reject() {
     rc=$?
     set -e
     [[ $rc != 0 && ! -s $IDISP_HOME/out ]]
+    if [[ $1 == hardware-check ]]; then [[ $rc == 2 ]]; fi
     grep -Fq -- "$reason" "$IDISP_HOME/error"
 }
 for id in 0 99 0102 1000000; do reject 'invalid VMID' status "$id"; done
@@ -159,7 +167,9 @@ mkdir -p "$IDISP_HOME/src/pve-idisp-guard-1.2.3"
 [[ $(suggest driver-update --c) == --check && $(suggest activate 102 --) == --replace-hook ]]
 [[ $(suggest unlock "$dir/102.conf" --) == --reset-budget ]]
 [[ -z $(suggest hook '') && -z $(suggest status 102 '') ]]
-[[ $(suggest hard) == hardware-check && $(suggest hardware-check --) == --help && -z $(suggest hardware-check 10) ]]
+[[ $(suggest hard) == hardware-check && $(suggest help hard) == hardware-check ]]
+[[ $(suggest hardware-check '') == $'-h\n--help' && $(suggest hardware-check --) == --help ]]
+[[ $(suggest hardware-check -h) == -h && -z $(suggest hardware-check 10) && -z $(suggest hardware-check --help '') ]]
 build/idisp-ctl help | awk '$2 == "CONFIG" || $1 ~ /^(hardware-check|dkms-|driver-update)/ { print $1 }' | sort > "$IDISP_HOME/actions"
 suggest help '' | sort | cmp - "$IDISP_HOME/actions"
 # Driver operations must reject extra positional arguments before reading any VM files.

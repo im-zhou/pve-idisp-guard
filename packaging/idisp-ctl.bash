@@ -21,7 +21,10 @@ _idisp_ctl() {
             *) return 0 ;;
         esac
         mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
-    elif [[ $action == dkms-* || $action == hardware-check ]]; then
+    elif [[ $action == hardware-check ]]; then
+        (( COMP_CWORD == 2 )) || return 0
+        mapfile -t COMPREPLY < <(compgen -W '-h --help' -- "$cur")
+    elif [[ $action == dkms-* ]]; then
         (( COMP_CWORD == 2 )) || return 0
         options='-h --help'
         if [[ $cur == -* ]]; then
