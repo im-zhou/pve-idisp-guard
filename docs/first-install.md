@@ -2,7 +2,7 @@
 
 [中文](first-install.zh-CN.md) · [README](../README.md) · [WinRE DMAR](#winre-dmar)
 
-Proxmox VE 9 (x86_64). Builds verified against `7.0.14-25-pve` and `7.0.14-37-pve`. Replace `200` with your VMID.
+Proxmox VE 9 (x86_64). Compare your hardware and display connections with the [tested systems](../README.md#tested-systems). Replace `200` with your VMID.
 
 | Device | PCI address | Hardware ID |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ Keep at least one display active for the initial snapshot. Use independent HDMI 
 
 A single DP-SST link on pipe A / DDI A can stay active. Other active routes require blanking at VM exit. MST, duplicate or unstable routes, active panel power sequencing, PSR, DSC, FEC, port sync and joined pipes can block reset. `snapshot_blank_check` covers only the host at capture time.
 
-**The 0.8.1 display changes have only been tested offline.** On close, the driver can attempt to disable VRR on independent DP-SST links with recognized timing controls and advancing frames. Inconsistent VRR state, pending pushes and timeouts still block reset. HDMI VRR and simultaneous HDCP and VRR remain unsupported.
+On independent DP-SST links, the driver attempts to disable variable refresh rate (VRR) only when it recognizes the timing controls and the frame counter advances. Inconsistent VRR state, pending pushes and timeouts block reset. HDMI VRR and simultaneous HDCP and VRR are unsupported.
 
 Active HDCP signalling still blocks reset. If the remaining checks pass, the driver attempts to stop cursor and plane fetches while leaving the links and HDCP signalling intact. For example, `pipes=0x3 hdcp=0x2 planes_off=0x3` means plane shutdown was verified for A and B, with HDCP signalling on B. Matching masks do not prove DMA is idle or permit a manual rebind. Check `faulted`, GPU DMAR messages and whether interrupt counts keep rising.
 

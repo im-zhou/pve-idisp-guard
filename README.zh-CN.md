@@ -4,31 +4,40 @@
 
 协调直通的 Intel 核显和 HDA 控制器复位，解决 PVE 上 Windows 虚拟机异常重启后 HDMI/DP 无声的问题。
 
-适用于 Alder Lake-P `8086:46a6` + `8086:51c8`，使用 DKMS。支持独立 HDMI 和 DP-SST 输出。仅 Pipe A / DDI A 单路 DP-SST 可在复位时保留画面，其他受支持的路径在 VM 退出时可能短暂黑屏。[显示限制](docs/first-install.zh-CN.md#显示限制)
+驱动通过 DKMS 安装，支持独立 HDMI 和 DP-SST 输出。仅 Pipe A / DDI A 单路 DP-SST 可在复位时保留画面，其他受支持的路径在 VM 退出时可能短暂黑屏。[显示限制](docs/first-install.zh-CN.md#显示限制)
 
-## 测试范围
+## 实测环境
 
-**0.8.1** 支持在部分 DP-SST 配置下关闭可变刷新率（VRR），对未确认关闭的显示平面重试一次，并加强故障隔离。改动已通过[离线回放](tests/test-display.c)，显示硬件卡死时仍无法保证 DMA 停止。下方实机结果来自早期版本。
+两台主机均使用 Intel Core i5-12600H（Alder Lake-P），将 Iris Xe 核显（`8086:46a6`）和 HDA 控制器（`8086:51c8`）直通给 Windows 11 虚拟机。HDMI/DP 音频编解码器均位于地址 2，ID 为 `0x8086281c`。
 
-**0.8.0** 使用两套 PVE 内核头文件分别完成 DKMS 构建。两台宿主机都用独立的无盘 QEMU 进程验证了退出与复位。普通退出不重启，`system_reset` 只冷启动一次，启动失败后锁定。测试模拟了 PVE 启动命令，未切换直通设备。
+| 项目 | 铭凡 M1 Plus | 铭凡 MS-01 |
+| --- | --- | --- |
+| 产品系列（DMI） | EliteMini Series | Venus Series |
+| 主板 / BIOS | RPBSH / 1.03 | AHWSA / 1.27 |
+| 内存 | 64 GB DDR5-4800 | 32 GB DDR5-4800 |
+| 板载模拟音频 | Conexant SN6140（`0x14f11f87`） | Realtek ALC269VC（`0x10ec0269`） |
+| PVE / 内核 | 9.3.1 / `7.0.14-37-pve` | 9.2.21 / `7.0.14-25-pve` |
+| pve-qemu-kvm | `11.1.3-7` | `11.0.3-4` |
+| 虚拟机机型 | `pc-i440fx-10.1` | `pc-i440fx-11.0+pve2` |
 
-| PVE | 内核 | pve-qemu-kvm | 实机检查 |
-| --- | --- | --- | --- |
-| 9.3.1 | `7.0.14-37-pve` | `11.1.3-7` | 单屏 DP-SST（DDI A）。运行中的 0.7.2 驱动通过新版检查，Windows 显示和音频设备正常 |
-| 9.2.21 | `7.0.14-25-pve` | `11.0.3-4` | Type-C DP-SST（TC3）和 HDMI 欺骗器（DDI A）。原生驱动接管，双路 ELD 有效，codec 返回 `0x8086281c` |
+### 显示管线与接线
 
-以下为 **0.7.7** 在第二套环境中的 Windows 11 直通实测。0.8.0 沿用该版本的内核复位代码。
+| 主机与接法 | 核显输出路径 | 接口与屏幕 |
+| --- | --- | --- |
+| M1 Plus 单屏 | Pipe A → DDI A → DP-SST | DP 转 HDMI → 三星显示器，4K 60 Hz |
+| MS-01 单屏 | Pipe A → TC1 → DP-SST | `DP-1` → USB-C 一线通显示器 |
+| MS-01 双屏 | Pipe A → TC3 → DP-SST | `DP-3` → USB-C 一线通显示器（`RTK2560`） |
+| MS-01 双屏 | Pipe B → DDI A → HDMI | `HDMI-A-1` → HDP-V105 欺骗器（`BBC0105`） |
 
-| 双屏测试 | 结果 |
-| --- | --- |
-| 正常关机 | 两路显示和音频均归还宿主机 |
-| 双屏亮屏 `qm stop` | 两条管线均已关闭（`pipes=0x3`），GPU 复位成功，`faulted=0` |
-| `qm reset`、单独蓝屏（`0xD1`） | 两次均自动重启，Windows 重新识别双屏，两个音频端点各播完 48,000 帧静音 PCM |
-| Windows 恢复环境（WinRE） | 默认新增 26 次 DMAR 中断，关闭 `hv-synic` 和 `hv-stimer` 后新增 0 次 |
+MS-01 单屏和双屏测试使用了不同的 USB-C 接口。宿主机 i915 驱动下各路均为 1920×1080 60 Hz，Windows 单屏测试还记录到 2560×1440 59 Hz。
 
-前三项均无新增 DMAR 错误。音频测试只检查 PCM 播放进度，未验证实际出声。[WinRE 原因及规避方法](docs/first-install.zh-CN.md#winre-dmar)
+### 实测结果
 
-Linux 下运行 `make check` 测试显示寄存器回放、复位、恢复策略、命令行、hook 和 DKMS。以 root 运行 `make check-integration` 模拟 QMP 和 PVE 操作。
+- **M1 Plus 单屏**在正常关机后开机、强停后手动开机和蓝屏后自动重启三种场景下，Windows 均能识别核显和三星显示器音频端点。
+- **MS-01 单屏和双屏**均通过正常关机、Windows 重启、亮屏 `qm stop`、`qm reset` 和单独触发蓝屏（`0xD1`）测试。
+- **MS-01 双屏**强停时两条管线均已关闭（`pipes=0x3`），GPU 复位成功，`faulted=0`。分别从 `qm reset` 和蓝屏恢复后，两个音频端点各播完 48,000 帧静音 PCM。仅核对播放进度，未验证扬声器出声。
+
+连续重置和蓝屏可能使 Windows 进入自动修复。相关的短时 DMAR 错误见 [WinRE 原因及规避方法](docs/first-install.zh-CN.md#winre-dmar)。
 
 ## 重启与恢复
 
